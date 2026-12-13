@@ -1,0 +1,22 @@
+# Binaries & build outputs
+bin/
+*.o
+*.so
+
+# Orbit data, NetCDF products, extracted caches & large outputs
+data/orbits/
+data/hitran/
+data/*.metbin
+cache/
+out/*.ch4out
+out/*.nc
+out/*.csv
+
+# Keep rendered figures in assets/
+!assets/
+!assets/*.png
+
+# Python / OS artifacts
+__pycache__/
+*.pyc
+.DS_Store

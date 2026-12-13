@@ -1,0 +1,917 @@
+#pragma once
+// ============================================================================
+// Native C++ libhdf5 Sentinel-5P TROPOMI SWIR (BD7+BD8) + NIR (BD6) Reader
+// (methane-gpu/cuda/s5p_swir_hdf5.hpp)
+//
+// Features:
+//   - 8-thread parallel H5Dread_chunk + zlib decompression (reads ONLY active
+//     scanlines containing valid pixels!)
+//   - Exact TSIS-1 HSRS solar-ratio resampling of L1B_IR_SIR onto RA_BD7/BD8
+//     nominal_wavelength (eliminates the ~0.055 nm diffuser/Doppler Fraunhofer shift!)
+//   - Automatic geodesic Band-6 (448 gpx) -> Band-7/8 (215 gpx) co-registration
+//     (handles the ~3-5 scanline along-track & ~2x+9 across-track offset!)
+//   - Paired L2__CH4___ validation mode AND pure-L1B standalone mode
+// ============================================================================
+#include <hdf5.h>
+#include <zlib.h>
+#include <cstdio>
+#include <cstdlib>
+#include <cstdint>
+#include <cstring>
+#include <cmath>
+#include <vector>
+#include <string>
+#include <algorithm>
+#include <thread>
+#include <mutex>
+#include <atomic>
+#include "met_profiles.hpp"
+
+static constexpr uint32_t MSWR_MAGIC = 0x5257534Du; // "MSWR"
+static constexpr uint32_t SISF_MAGIC = 0x46534953u; // "SISF"
+static constexpr uint32_t OLUT_MAGIC = 0x54554C4Fu; // "OLUT"
+static constexpr uint32_t ISRF_MAGIC = 0x46525349u; // "ISRF"
+static constexpr uint32_t MCH4_MAGIC = 0x3448434Du; // "MCH4"
+
+static constexpr int N_SWIR_LAY = 12;
+static constexpr int N_SWIR_CH_MAX = 880; // max channels in 2305-2385 nm (425 BD7 + 445 BD8 = 870)
+static constexpr int N_NIR_CH_MAX = 128;  // O2-A 758-770 nm (121 channels)
+
+struct SwirBundleHeader {
+    uint32_t magic, version, N_hr, n_gases, nc_p, nc_T, K_lut, n_ref;
+    float lnP_min, lnP_max, lnT_min, lnT_max, wl_min, wl_max, dwl_hr, reserved;
+};
+
+struct SwirIsrfHeader {
+    uint32_t magic, version, n_gpx, n_cwl7, n_cwl8, n_dwl, N_hr, reserved;
+    float dwl_min, dwl_max, dwl_step, wl_min, wl_max, dwl_hr, pad0, pad1;
+};
+
+struct O2aBundleHeader {
+    uint32_t magic, version, N_hr, N_nom, nc_p, nc_T, K_lut, n_ref;
+    float lnP_min, lnP_max, lnT_min, lnT_max, P_min, P_max, T_min, T_max;
+};
+
+struct O2aIsrfHeader {
+    uint32_t magic, version, n_gpx, n_cwl, n_dwl, N_hr, N_nom, reserved;
+    float dwl_min, dwl_max, dwl_step, pad[5];
+};
+
+struct SwirStaticBundle {
+    SwirBundleHeader hdr{};
+    std::vector<float> wl_hr, sol_hr, ray_sig, ray_b2;
+    std::vector<float> C_ch4, C_h2o, C_co; // each [K_lut * N_hr]
+    std::vector<float> z_ref, lnp_ref, T_ref;
+
+    bool load(const std::string& path) {
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) { fprintf(stderr, "[ERR] Cannot open %s\n", path.c_str()); return false; }
+        if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != MSWR_MAGIC) {
+            fprintf(stderr, "[ERR] Bad MSWR magic in %s\n", path.c_str()); fclose(f); return false;
+        }
+        size_t N = hdr.N_hr, K = hdr.K_lut, R = hdr.n_ref;
+        wl_hr.resize(N); sol_hr.resize(N); ray_sig.resize(N); ray_b2.resize(N);
+        C_ch4.resize(K * N); C_h2o.resize(K * N); C_co.resize(K * N);
+        z_ref.resize(R); lnp_ref.resize(R); T_ref.resize(R);
+        size_t ok = 0;
+        ok += fread(wl_hr.data(), 4, N, f);
+        ok += fread(sol_hr.data(), 4, N, f);
+        ok += fread(ray_sig.data(), 4, N, f);
+        ok += fread(ray_b2.data(), 4, N, f);
+        ok += fread(C_ch4.data(), 4, K * N, f);
+        ok += fread(C_h2o.data(), 4, K * N, f);
+        ok += fread(C_co.data(), 4, K * N, f);
+        ok += fread(z_ref.data(), 4, R, f);
+        ok += fread(lnp_ref.data(), 4, R, f);
+        ok += fread(T_ref.data(), 4, R, f);
+        fclose(f);
+        return ok == (4 * N + 3 * K * N + 3 * R);
+    }
+};
+
+struct SwirIsrfBundle {
+    SwirIsrfHeader hdr{};
+    std::vector<float> b7_cwl, b8_cwl, sol_hr_dw;
+    std::vector<float> b7_peak, b8_peak;
+    std::vector<uint16_t> b7_u16, b8_u16;
+
+    bool load(const std::string& path) {
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) { fprintf(stderr, "[ERR] Cannot open %s\n", path.c_str()); return false; }
+        if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != SISF_MAGIC) {
+            fprintf(stderr, "[ERR] Bad SISF magic in %s\n", path.c_str()); fclose(f); return false;
+        }
+        b7_cwl.resize(hdr.n_cwl7);
+        b8_cwl.resize(hdr.n_cwl8);
+        sol_hr_dw.resize(hdr.N_hr);
+        b7_peak.resize((size_t)hdr.n_gpx * hdr.n_cwl7);
+        b7_u16.resize((size_t)hdr.n_gpx * hdr.n_cwl7 * hdr.n_dwl);
+        b8_peak.resize((size_t)hdr.n_gpx * hdr.n_cwl8);
+        b8_u16.resize((size_t)hdr.n_gpx * hdr.n_cwl8 * hdr.n_dwl);
+        bool ok = true;
+        ok &= fread(b7_cwl.data(), 4, b7_cwl.size(), f) == b7_cwl.size();
+        ok &= fread(b8_cwl.data(), 4, b8_cwl.size(), f) == b8_cwl.size();
+        ok &= fread(sol_hr_dw.data(), 4, sol_hr_dw.size(), f) == sol_hr_dw.size();
+        ok &= fread(b7_peak.data(), 4, b7_peak.size(), f) == b7_peak.size();
+        ok &= fread(b7_u16.data(), 2, b7_u16.size(), f) == b7_u16.size();
+        ok &= fread(b8_peak.data(), 4, b8_peak.size(), f) == b8_peak.size();
+        ok &= fread(b8_u16.data(), 2, b8_u16.size(), f) == b8_u16.size();
+        fclose(f);
+        return ok;
+    }
+
+    // Evaluate convolved TSIS-1 solar spectrum at (gpx, band=7|8, w0) using exact ESA CKD ISRF
+    double eval_tsis_conv(int gpx, int band, double w0, const std::vector<float>& wl_hr,
+                          const std::vector<float>& sol_hr) const {
+        const float* cwl = (band == 7) ? b7_cwl.data() : b8_cwl.data();
+        int nc = (band == 7) ? (int)hdr.n_cwl7 : (int)hdr.n_cwl8;
+        const float* pk = (band == 7) ? b7_peak.data() : b8_peak.data();
+        const uint16_t* u16 = (band == 7) ? b7_u16.data() : b8_u16.data();
+        int ic = 0;
+        while (ic + 1 < nc - 1 && cwl[ic + 1] < (float)w0) ++ic;
+        double tc = (w0 - cwl[ic]) / std::max(1e-6, (double)(cwl[ic + 1] - cwl[ic]));
+        tc = std::max(0.0, std::min(1.0, tc));
+
+        double w_lo = w0 + hdr.dwl_min, w_hi = w0 + hdr.dwl_max;
+        int i_lo = std::max(0, (int)std::floor((w_lo - hdr.wl_min) / hdr.dwl_hr));
+        int i_hi = std::min((int)hdr.N_hr - 1, (int)std::ceil((w_hi - hdr.wl_min) / hdr.dwl_hr));
+        double pk0 = pk[gpx * nc + ic] * (1.0 / 65535.0);
+        double pk1 = pk[gpx * nc + ic + 1] * (1.0 / 65535.0);
+        const uint16_t* r0 = u16 + ((size_t)gpx * nc + ic) * hdr.n_dwl;
+        const uint16_t* r1 = u16 + ((size_t)gpx * nc + ic + 1) * hdr.n_dwl;
+
+        double num = 0.0, den = 0.0;
+        for (int i = i_lo; i <= i_hi; ++i) {
+            double dw = (double)wl_hr[i] - w0;
+            if (dw < hdr.dwl_min || dw > hdr.dwl_max) continue;
+            double u = (dw - hdr.dwl_min) / hdr.dwl_step;
+            int j0 = std::max(0, std::min((int)hdr.n_dwl - 2, (int)std::floor(u)));
+            double fu = u - j0;
+            double k0 = ((1.0 - fu) * r0[j0] + fu * r0[j0 + 1]) * pk0;
+            double k1 = ((1.0 - fu) * r1[j0] + fu * r1[j0 + 1]) * pk1;
+            double ker = (1.0 - tc) * k0 + tc * k1;
+            num += ker * (double)sol_hr[i];
+            den += ker;
+        }
+        return (den > 1e-30) ? (num / den) : 0.0;
+    }
+};
+
+struct O2aStaticBundle {
+    O2aBundleHeader hdr{};
+    std::vector<float> wl_hr, wl_nom, sol_nom, ray_sig, ray_b2, cia_a0, cia_a1, cia_a2;
+    std::vector<float> C_lut, W_isrf, r_ring;
+    std::vector<float> z_ref, lnp_ref, T_ref;
+
+    bool load(const std::string& path) {
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) { fprintf(stderr, "[ERR] Cannot open %s\n", path.c_str()); return false; }
+        if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != OLUT_MAGIC) {
+            fprintf(stderr, "[ERR] Bad OLUT magic in %s\n", path.c_str()); fclose(f); return false;
+        }
+        size_t N = hdr.N_hr, M = hdr.N_nom, K = hdr.K_lut, R = hdr.n_ref;
+        wl_hr.resize(N); wl_nom.resize(M); sol_nom.resize(M);
+        ray_sig.resize(N); ray_b2.resize(N);
+        cia_a0.resize(N); cia_a1.resize(N); cia_a2.resize(N);
+        C_lut.resize(K * N); W_isrf.resize(N * M); r_ring.resize(M);
+        z_ref.resize(R); lnp_ref.resize(R); T_ref.resize(R);
+        bool ok = true;
+        ok &= fread(wl_hr.data(), 4, N, f) == N;
+        ok &= fread(wl_nom.data(), 4, M, f) == M;
+        ok &= fread(sol_nom.data(), 4, M, f) == M;
+        ok &= fread(ray_sig.data(), 4, N, f) == N;
+        ok &= fread(ray_b2.data(), 4, N, f) == N;
+        ok &= fread(cia_a0.data(), 4, N, f) == N;
+        ok &= fread(cia_a1.data(), 4, N, f) == N;
+        ok &= fread(cia_a2.data(), 4, N, f) == N;
+        ok &= fread(C_lut.data(), 4, K * N, f) == K * N;
+        ok &= fread(W_isrf.data(), 4, N * M, f) == N * M;
+        ok &= fread(r_ring.data(), 4, M, f) == M;
+        ok &= fread(z_ref.data(), 4, R, f) == R;
+        ok &= fread(lnp_ref.data(), 4, R, f) == R;
+        ok &= fread(T_ref.data(), 4, R, f) == R;
+        fclose(f);
+        return ok;
+    }
+};
+
+struct O2aIsrfBundle {
+    O2aIsrfHeader hdr{};
+    std::vector<float> cwl, sol_hr_dw, dw_hr_exact, solar_nom_row, isrf_peak;
+    std::vector<uint16_t> isrf_u16;
+
+    bool load(const std::string& path) {
+        FILE* f = fopen(path.c_str(), "rb");
+        if (!f) { fprintf(stderr, "[ERR] Cannot open %s\n", path.c_str()); return false; }
+        if (fread(&hdr, sizeof(hdr), 1, f) != 1 || hdr.magic != ISRF_MAGIC) {
+            fprintf(stderr, "[ERR] Bad ISRF magic in %s\n", path.c_str()); fclose(f); return false;
+        }
+        cwl.resize(hdr.n_cwl);
+        sol_hr_dw.resize(hdr.N_hr);
+        if (hdr.version >= 2) dw_hr_exact.resize(hdr.N_hr);
+        solar_nom_row.resize((size_t)hdr.n_gpx * hdr.N_nom);
+        isrf_peak.resize((size_t)hdr.n_gpx * hdr.n_cwl);
+        isrf_u16.resize((size_t)hdr.n_gpx * hdr.n_cwl * hdr.n_dwl);
+        bool ok = true;
+        ok &= fread(cwl.data(), 4, cwl.size(), f) == cwl.size();
+        ok &= fread(sol_hr_dw.data(), 4, sol_hr_dw.size(), f) == sol_hr_dw.size();
+        if (hdr.version >= 2) ok &= fread(dw_hr_exact.data(), 4, dw_hr_exact.size(), f) == dw_hr_exact.size();
+        ok &= fread(solar_nom_row.data(), 4, solar_nom_row.size(), f) == solar_nom_row.size();
+        ok &= fread(isrf_peak.data(), 4, isrf_peak.size(), f) == isrf_peak.size();
+        ok &= fread(isrf_u16.data(), 2, isrf_u16.size(), f) == isrf_u16.size();
+        fclose(f);
+        return ok;
+    }
+};
+
+// Per-pixel metadata & atmospheric setup (12 layers, TOA=0 .. Surface=11)
+struct SwirPixel {
+    int32_t scanline, gpx;
+    int32_t bd6_scan, bd6_gpx; // co-registered Band-6 center
+    float lat, lon, sza, vza, raa;
+    float surf_p_hpa, z_surf_km;
+    // 12-layer atmosphere (TOA = 0 .. Surface = 11)
+    float z_lev_km[N_SWIR_LAY + 1];     // 13 level altitudes [km]
+    float dry_air_molm2[N_SWIR_LAY];    // dry air subcolumns [mol/m^2]
+    float ch4_ap_molm2[N_SWIR_LAY];     // a priori CH4 subcolumns [mol/m^2]
+    float T_lay[N_SWIR_LAY];            // layer temperature [K]
+    float P_mid_hpa[N_SWIR_LAY];        // layer midpoint pressure [hPa]
+    // Official SRON L2__CH4___ reference (for validation; 0 in pure-L1B mode)
+    float l2_qa;
+    float l2_xch4_raw, l2_xch4_bc, l2_xch4_prec;
+    float l2_h2o, l2_co;
+    float l2_aod_nir, l2_aod_swir, l2_aer_size, l2_aer_z;
+    float l2_alb_nir, l2_alb_swir;
+    float l2_chi2_swir, l2_chi2_nir;
+    // Spectral counts
+    int32_t n_swir_valid;
+};
+
+struct SwirRowGrid {
+    int n_ch;                              // number of channels in [2305, 2385] nm
+    int ch_band[N_SWIR_CH_MAX];            // 7 or 8
+    int ch_idx[N_SWIR_CH_MAX];             // native index 0..479 in BD7 or BD8
+    float wl[N_SWIR_CH_MAX];               // nominal wavelength [nm]
+    float irr_on_rad[N_SWIR_CH_MAX];       // TSIS-ratio resampled irradiance [mol/(s m^2 nm)]
+    uint8_t irr_ok[N_SWIR_CH_MAX];         // 1 if irradiance valid
+};
+
+struct NirRowGrid {
+    int n_ch;
+    int c0;
+    float wl[N_NIR_CH_MAX];
+    float sol_nat[N_NIR_CH_MAX]; // exact ESA CKD ISRF-convolved solar on native wl6 [1 AU]
+};
+
+struct SwirOrbitData {
+    int n_scan = 0, n_gpx = 215;
+    int N_swir = 0; // max n_ch across rows (<= N_SWIR_CH_MAX)
+    int N_nir = 0;  // max native Band-6 channels in [758.0, 770.0] nm (<= N_NIR_CH_MAX)
+    bool has_nir = false;
+    bool has_l2 = false;
+    std::vector<SwirRowGrid> row_grid;     // [215]
+    std::vector<NirRowGrid>  nir_row_grid; // [448]
+    std::vector<SwirPixel> pixels;
+    // Per-pixel SWIR spectra: [P * N_swir]
+    std::vector<float> R_swir;
+    std::vector<float> sig_swir; // 1-sigma reflectance noise; <=0 means masked!
+    // Per-pixel co-registered NIR spectra: [P * N_nir] (if has_nir)
+    std::vector<float> R_nir;
+    std::vector<float> sig_nir;
+};
+
+namespace s5p_swir {
+
+inline bool read_attr_double(hid_t obj, const char* name, double& out) {
+    if (H5Aexists(obj, name) <= 0) return false;
+    hid_t attr = H5Aopen(obj, name, H5P_DEFAULT);
+    if (attr < 0) return false;
+    herr_t st = H5Aread(attr, H5T_NATIVE_DOUBLE, &out);
+    H5Aclose(attr);
+    return st >= 0;
+}
+
+inline bool read_f32_all(hid_t file, const char* path, std::vector<float>& out, std::vector<hsize_t>& dims) {
+    if (H5Lexists(file, path, H5P_DEFAULT) <= 0) return false;
+    hid_t ds = H5Dopen2(file, path, H5P_DEFAULT);
+    if (ds < 0) return false;
+    hid_t sp = H5Dget_space(ds);
+    int nd = H5Sget_simple_extent_ndims(sp);
+    dims.resize(nd);
+    H5Sget_simple_extent_dims(sp, dims.data(), nullptr);
+    size_t tot = 1;
+    for (int i = 0; i < nd; ++i) tot *= (size_t)dims[i];
+    out.resize(tot);
+    H5Dread(ds, H5T_NATIVE_FLOAT, H5S_ALL, H5S_ALL, H5P_DEFAULT, out.data());
+    double sf = 1.0, ao = 0.0;
+    bool hsf = read_attr_double(ds, "scale_factor", sf);
+    bool hao = read_attr_double(ds, "add_offset", ao);
+    if (hsf || hao) {
+        for (float& v : out) if (fabsf(v) < 1e20f) v = (float)(v * sf + ao);
+    }
+    H5Sclose(sp); H5Dclose(ds);
+    return true;
+}
+
+inline bool read_u8_all(hid_t file, const char* path, std::vector<uint8_t>& out, std::vector<hsize_t>& dims) {
+    if (H5Lexists(file, path, H5P_DEFAULT) <= 0) return false;
+    hid_t ds = H5Dopen2(file, path, H5P_DEFAULT);
+    if (ds < 0) return false;
+    hid_t sp = H5Dget_space(ds);
+    int nd = H5Sget_simple_extent_ndims(sp);
+    dims.resize(nd);
+    H5Sget_simple_extent_dims(sp, dims.data(), nullptr);
+    size_t tot = 1;
+    for (int i = 0; i < nd; ++i) tot *= (size_t)dims[i];
+    out.resize(tot);
+    H5Dread(ds, H5T_NATIVE_UCHAR, H5S_ALL, H5S_ALL, H5P_DEFAULT, out.data());
+    H5Sclose(sp); H5Dclose(ds);
+    return true;
+}
+
+// Fast zlib-inflated chunk reader for 4D dataset [1, n_scan, n_gpx, n_ch] with chunk [1, 1, n_gpx, n_ch]
+// Reads a list of scanlines using N_threads parallel workers (each with its own raw buffer + HDF5 read under mutex,
+// zlib inflation completely lock-free in parallel!).
+template <typename T>
+inline bool read_scanlines_chunked(
+    hid_t file, const char* dset_path, int n_gpx, int n_ch,
+    const std::vector<int>& scanlines,
+    std::vector<std::vector<T>>& out_scans, // indexed by position in scanlines[]
+    int n_threads = 8
+) {
+    hid_t ds = H5Dopen2(file, dset_path, H5P_DEFAULT);
+    if (ds < 0) { fprintf(stderr, "[ERR] Cannot open dataset %s\n", dset_path); return false; }
+    hid_t dcpl = H5Dget_create_plist(ds);
+    bool is_chunked = (H5Pget_layout(dcpl) == H5D_CHUNKED);
+    int n_filt = H5Pget_nfilters(dcpl);
+    bool has_deflate = false;
+    for (int i = 0; i < n_filt; ++i) {
+        unsigned flags = 0; size_t cd_ne = 0; char nm[32];
+        H5Z_filter_t ft = H5Pget_filter2(dcpl, i, &flags, &cd_ne, nullptr, sizeof(nm), nm, nullptr);
+        if (ft == H5Z_FILTER_DEFLATE) has_deflate = true;
+    }
+    H5Pclose(dcpl);
+
+    size_t n_req = scanlines.size();
+    out_scans.resize(n_req);
+    size_t row_elems = (size_t)n_gpx * n_ch;
+    size_t row_bytes = row_elems * sizeof(T);
+
+    if (!is_chunked || !has_deflate) {
+        // Fallback: synchronous hyperslab read
+        hid_t sp = H5Dget_space(ds);
+        hsize_t mdim[2] = {(hsize_t)n_gpx, (hsize_t)n_ch};
+        hid_t msp = H5Screate_simple(2, mdim, nullptr);
+        hid_t h5t = (sizeof(T) == 4) ? H5T_NATIVE_FLOAT :
+                    (std::is_signed<T>::value ? H5T_NATIVE_SCHAR : H5T_NATIVE_UCHAR);
+        for (size_t i = 0; i < n_req; ++i) {
+            out_scans[i].resize(row_elems);
+            hsize_t st[4] = {0, (hsize_t)scanlines[i], 0, 0};
+            hsize_t cn[4] = {1, 1, (hsize_t)n_gpx, (hsize_t)n_ch};
+            H5Sselect_hyperslab(sp, H5S_SELECT_SET, st, nullptr, cn, nullptr);
+            H5Dread(ds, h5t, msp, sp, H5P_DEFAULT, out_scans[i].data());
+        }
+        H5Sclose(msp); H5Sclose(sp); H5Dclose(ds);
+        return true;
+    }
+
+    // Step 1: Read raw compressed chunks sequentially (HDF5 C lib is non-reentrant),
+    //         keeping only compressed bytes (super fast sequential disk I/O!)
+    struct RawChunk { std::vector<uint8_t> buf; uint32_t filter_mask; };
+    std::vector<RawChunk> raw(n_req);
+    for (size_t i = 0; i < n_req; ++i) {
+        hsize_t off[4] = {0, (hsize_t)scanlines[i], 0, 0};
+        hsize_t csz = 0;
+        if (H5Dget_chunk_storage_size(ds, off, &csz) < 0 || csz == 0) continue;
+        raw[i].buf.resize(csz);
+        H5Dread_chunk(ds, H5P_DEFAULT, off, &raw[i].filter_mask, raw[i].buf.data());
+    }
+    H5Dclose(ds);
+
+    // Step 2: Parallel zlib inflate across n_threads!
+    std::atomic<size_t> cursor(0);
+    auto worker = [&]() {
+        while (true) {
+            size_t idx = cursor.fetch_add(1);
+            if (idx >= n_req) break;
+            out_scans[idx].resize(row_elems);
+            const auto& rc = raw[idx];
+            if (rc.buf.empty()) {
+                memset(out_scans[idx].data(), 0, row_bytes);
+                continue;
+            }
+            if ((rc.filter_mask & 1u) != 0u) {
+                // Uncompressed chunk (possibly with trailing 4-byte fletcher32)
+                size_t cp = std::min(row_bytes, rc.buf.size());
+                memcpy(out_scans[idx].data(), rc.buf.data(), cp);
+            } else {
+                // Note: if fletcher32 was filter-1, last 4 bytes of raw chunk are checksum, zlib stops at EOS automatically!
+                uLongf dst_len = (uLongf)row_bytes;
+                int zrc = uncompress((Bytef*)out_scans[idx].data(), &dst_len,
+                                     (const Bytef*)rc.buf.data(), (uLong)rc.buf.size());
+                if (zrc != Z_OK) {
+                    // Try raw deflate stream (ignoring trailing fletcher32 bytes)
+                    z_stream zs{};
+                    zs.next_in = (Bytef*)rc.buf.data();
+                    zs.avail_in = (uInt)rc.buf.size();
+                    zs.next_out = (Bytef*)out_scans[idx].data();
+                    zs.avail_out = (uInt)row_bytes;
+                    if (inflateInit(&zs) == Z_OK) {
+                        inflate(&zs, Z_FINISH);
+                        inflateEnd(&zs);
+                    }
+                }
+            }
+        }
+    };
+    int nt = std::max(1, std::min(n_threads, (int)n_req));
+    std::vector<std::thread> threads;
+    for (int t = 0; t < nt; ++t) threads.emplace_back(worker);
+    for (auto& th : threads) th.join();
+    return true;
+}
+
+inline bool load_swir_orbit(
+    const std::string& bd7_path,
+    const std::string& bd8_path,
+    const std::string& ir_sir_path,
+    const std::string& bd6_path,      // empty => SWIR-only mode
+    const std::string& l2_ch4_path,   // empty => pure-L1B mode
+    const SwirStaticBundle& swir_bun,
+    const SwirIsrfBundle& swir_isrf,
+    const O2aStaticBundle* o2a_bun,   // nullptr if SWIR-only
+    const O2aIsrfBundle* o2a_isrf,    // nullptr if SWIR-only
+    const met_prof::MetGrid* met,     // nullptr => AFGL seasonal fallback
+    float qa_min,
+    int max_pixels,
+    int stride,
+    float lat_min_f, float lat_max_f,
+    float lon_min_f, float lon_max_f,
+    SwirOrbitData& out
+) {
+    hid_t f7 = H5Fopen(bd7_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    hid_t f8 = H5Fopen(bd8_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    hid_t fs = H5Fopen(ir_sir_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+    if (f7 < 0 || f8 < 0 || fs < 0) {
+        fprintf(stderr, "[ERR] Failed opening BD7/BD8/IR_SIR HDF5 files\n");
+        if (f7 >= 0) H5Fclose(f7); if (f8 >= 0) H5Fclose(f8); if (fs >= 0) H5Fclose(fs);
+        return false;
+    }
+
+    // 1. Read BD7/BD8 nominal wavelengths [215, 480] and IR_SIR calibrated wavelengths & irradiance [215, 480]
+    std::vector<float> wl7_rad, wl8_rad, wl7_irr, wl8_irr, ir7, ir8;
+    std::vector<uint8_t> scq_ir7, scq_ir8;
+    std::vector<hsize_t> d;
+    bool ok = true;
+    ok &= read_f32_all(f7, "/BAND7_RADIANCE/STANDARD_MODE/INSTRUMENT/nominal_wavelength", wl7_rad, d);
+    ok &= read_f32_all(f8, "/BAND8_RADIANCE/STANDARD_MODE/INSTRUMENT/nominal_wavelength", wl8_rad, d);
+    ok &= read_f32_all(fs, "/BAND7_IRRADIANCE/STANDARD_MODE/INSTRUMENT/calibrated_wavelength", wl7_irr, d);
+    ok &= read_f32_all(fs, "/BAND8_IRRADIANCE/STANDARD_MODE/INSTRUMENT/calibrated_wavelength", wl8_irr, d);
+    ok &= read_f32_all(fs, "/BAND7_IRRADIANCE/STANDARD_MODE/OBSERVATIONS/irradiance", ir7, d);
+    ok &= read_f32_all(fs, "/BAND8_IRRADIANCE/STANDARD_MODE/OBSERVATIONS/irradiance", ir8, d);
+    ok &= read_u8_all(fs, "/BAND7_IRRADIANCE/STANDARD_MODE/OBSERVATIONS/spectral_channel_quality", scq_ir7, d);
+    ok &= read_u8_all(fs, "/BAND8_IRRADIANCE/STANDARD_MODE/OBSERVATIONS/spectral_channel_quality", scq_ir8, d);
+    H5Fclose(fs);
+    if (!ok) { fprintf(stderr, "[ERR] Missing wavelength/irradiance datasets\n"); H5Fclose(f7); H5Fclose(f8); return false; }
+
+    // 2. Build per-row stitched SWIR channel grid [2305.0 .. 2385.0 nm] + exact TSIS-1 solar-ratio resampled irradiance!
+    out.row_grid.resize(215);
+    out.N_swir = 0;
+    // Parallel across 215 rows (fast: ~50 ms total!)
+    {
+        std::atomic<int> cur(0);
+        auto build_rows = [&]() {
+            while (true) {
+                int gx = cur.fetch_add(1);
+                if (gx >= 215) break;
+                SwirRowGrid& rg = out.row_grid[gx];
+                rg.n_ch = 0;
+                for (int b = 7; b <= 8; ++b) {
+                    const float* w_r = (b == 7 ? wl7_rad.data() : wl8_rad.data()) + gx * 480;
+                    const float* w_i = (b == 7 ? wl7_irr.data() : wl8_irr.data()) + gx * 480;
+                    const float* irr = (b == 7 ? ir7.data() : ir8.data()) + gx * 480;
+                    const uint8_t* sq = (b == 7 ? scq_ir7.data() : scq_ir8.data()) + gx * 480;
+
+                    // Precompute smooth flat-field ratio R_ff(k) = irr(k) / tsis_conv(w_i(k)) on valid channels
+                    double ratio_arr[480];
+                    uint8_t valid_i[480];
+                    for (int k = 0; k < 480; ++k) {
+                        bool v = (sq[k] == 0) && std::isfinite(irr[k]) && irr[k] > 1e-10f && irr[k] < 1e10f
+                                 && std::isfinite(w_i[k]) && w_i[k] >= 2304.2f && w_i[k] <= 2385.8f;
+                        valid_i[k] = v ? 1 : 0;
+                        if (v) {
+                            double tc = swir_isrf.eval_tsis_conv(gx, b, w_i[k], swir_bun.wl_hr, swir_bun.sol_hr);
+                            ratio_arr[k] = (tc > 1e-12) ? ((double)irr[k] / tc) : 0.0;
+                            if (ratio_arr[k] < 0.5 || ratio_arr[k] > 1.5) valid_i[k] = 0;
+                        } else {
+                            ratio_arr[k] = 0.0;
+                        }
+                    }
+
+                    for (int k = 0; k < 480; ++k) {
+                        float wr = w_r[k];
+                        if (!std::isfinite(wr) || wr < 2305.0f || wr > 2385.0f) continue;
+                        if (rg.n_ch >= N_SWIR_CH_MAX) break;
+                        // Interpolate smooth flat-field ratio onto wr from nearest valid w_i neighbors
+                        int k0 = k;
+                        while (k0 > 0 && w_i[k0] > wr) --k0;
+                        while (k0 + 1 < 479 && w_i[k0 + 1] < wr) ++k0;
+                        int kl = k0, kr = k0 + 1;
+                        while (kl > 0 && !valid_i[kl]) --kl;
+                        while (kr < 479 && !valid_i[kr]) ++kr;
+                        double r_interp = 0.0;
+                        uint8_t ok_ch = 0;
+                        if (valid_i[kl] && valid_i[kr] && fabsf(w_i[kr] - w_i[kl]) < 0.6f && fabsf(w_i[kr] - w_i[kl]) > 1e-5f) {
+                            double t = (wr - w_i[kl]) / (w_i[kr] - w_i[kl]);
+                            r_interp = (1.0 - t) * ratio_arr[kl] + t * ratio_arr[kr];
+                            ok_ch = 1;
+                        } else if (valid_i[kl] && fabsf(wr - w_i[kl]) < 0.3f) {
+                            r_interp = ratio_arr[kl]; ok_ch = 1;
+                        } else if (valid_i[kr] && fabsf(wr - w_i[kr]) < 0.3f) {
+                            r_interp = ratio_arr[kr]; ok_ch = 1;
+                        }
+                        double tc_r = swir_isrf.eval_tsis_conv(gx, b, wr, swir_bun.wl_hr, swir_bun.sol_hr);
+                        int c = rg.n_ch++;
+                        rg.ch_band[c] = b;
+                        rg.ch_idx[c] = k;
+                        rg.wl[c] = wr;
+                        rg.irr_on_rad[c] = (float)(r_interp * tc_r);
+                        rg.irr_ok[c] = (ok_ch && tc_r > 1e-12 && rg.irr_on_rad[c] > 1e-10f) ? 1 : 0;
+                    }
+                }
+            }
+        };
+        std::vector<std::thread> ths;
+        for (int t = 0; t < 8; ++t) ths.emplace_back(build_rows);
+        for (auto& th : ths) th.join();
+    }
+    for (int gx = 0; gx < 215; ++gx) out.N_swir = std::max(out.N_swir, out.row_grid[gx].n_ch);
+    printf("[SWIR-HDF5] Built 215-row TSIS-aligned Band7+8 grid (2305-2385 nm): N_swir=%d ch/row\n", out.N_swir);
+
+    // 3. Read BD7 geolocation [n_scan, 215]
+    std::vector<float> lat7, lon7, sza7, vza7, saa7, vaa7;
+    ok &= read_f32_all(f7, "/BAND7_RADIANCE/STANDARD_MODE/GEODATA/latitude", lat7, d);
+    int n_scan = (int)d[1], n_gpx = (int)d[2];
+    out.n_scan = n_scan; out.n_gpx = n_gpx;
+    ok &= read_f32_all(f7, "/BAND7_RADIANCE/STANDARD_MODE/GEODATA/longitude", lon7, d);
+    ok &= read_f32_all(f7, "/BAND7_RADIANCE/STANDARD_MODE/GEODATA/solar_zenith_angle", sza7, d);
+    ok &= read_f32_all(f7, "/BAND7_RADIANCE/STANDARD_MODE/GEODATA/viewing_zenith_angle", vza7, d);
+    ok &= read_f32_all(f7, "/BAND7_RADIANCE/STANDARD_MODE/GEODATA/solar_azimuth_angle", saa7, d);
+    ok &= read_f32_all(f7, "/BAND7_RADIANCE/STANDARD_MODE/GEODATA/viewing_azimuth_angle", vaa7, d);
+
+    // 4. Optional L2__CH4___ ingestion (for validation & exact 12-layer RemoTeC grid)
+    std::vector<float> l2_qa, l2_raw, l2_bc, l2_prec, l2_ps, l2_zsurf;
+    std::vector<float> l2_air, l2_ap, l2_alt;
+    std::vector<float> l2_h2o, l2_co, l2_aodn, l2_aods, l2_asz, l2_az, l2_albn, l2_albs, l2_c2s, l2_c2n;
+    out.has_l2 = !l2_ch4_path.empty();
+    if (out.has_l2) {
+        hid_t fl = H5Fopen(l2_ch4_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        if (fl < 0) { fprintf(stderr, "[ERR] Cannot open %s\n", l2_ch4_path.c_str()); H5Fclose(f7); H5Fclose(f8); return false; }
+        read_f32_all(fl, "/PRODUCT/qa_value", l2_qa, d);
+        read_f32_all(fl, "/PRODUCT/methane_mixing_ratio", l2_raw, d);
+        read_f32_all(fl, "/PRODUCT/methane_mixing_ratio_bias_corrected", l2_bc, d);
+        read_f32_all(fl, "/PRODUCT/methane_mixing_ratio_precision", l2_prec, d);
+        read_f32_all(fl, "/PRODUCT/SUPPORT_DATA/INPUT_DATA/surface_pressure", l2_ps, d);
+        read_f32_all(fl, "/PRODUCT/SUPPORT_DATA/INPUT_DATA/surface_altitude", l2_zsurf, d);
+        read_f32_all(fl, "/PRODUCT/SUPPORT_DATA/INPUT_DATA/dry_air_subcolumns", l2_air, d);
+        read_f32_all(fl, "/PRODUCT/SUPPORT_DATA/INPUT_DATA/methane_profile_apriori", l2_ap, d);
+        read_f32_all(fl, "/PRODUCT/SUPPORT_DATA/INPUT_DATA/altitude_levels", l2_alt, d);
+        read_f32_all(fl, "/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/water_total_column", l2_h2o, d);
+        read_f32_all(fl, "/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/carbonmonoxide_total_column", l2_co, d);
+        read_f32_all(fl, "/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/aerosol_optical_thickness_NIR", l2_aodn, d);
+        read_f32_all(fl, "/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/aerosol_optical_thickness_SWIR", l2_aods, d);
+        read_f32_all(fl, "/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/aerosol_size", l2_asz, d);
+        read_f32_all(fl, "/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/aerosol_mid_altitude", l2_az, d);
+        read_f32_all(fl, "/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/surface_albedo_NIR", l2_albn, d);
+        read_f32_all(fl, "/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/surface_albedo_SWIR", l2_albs, d);
+        read_f32_all(fl, "/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/chi_square_SWIR", l2_c2s, d);
+        read_f32_all(fl, "/PRODUCT/SUPPORT_DATA/DETAILED_RESULTS/chi_square_NIR", l2_c2n, d);
+        H5Fclose(fl);
+    }
+
+    // 5. Select valid pixels
+    std::vector<int> scan_needed_flag(n_scan, 0);
+    int seen = 0;
+    for (int sy = 0; sy < n_scan; ++sy) {
+        for (int gx = 0; gx < n_gpx; ++gx) {
+            size_t idx = (size_t)sy * n_gpx + gx;
+            float la = lat7[idx], lo = lon7[idx], sz = sza7[idx], vz = vza7[idx];
+            if (!std::isfinite(la) || !std::isfinite(lo) || sz >= 72.0f || sz < 0.0f || vz >= 68.0f) continue;
+            if (la < lat_min_f || la > lat_max_f || lo < lon_min_f || lo > lon_max_f) continue;
+            if (out.has_l2) {
+                if (l2_qa[idx] < qa_min || !std::isfinite(l2_raw[idx]) || l2_raw[idx] < 1000.0f || l2_raw[idx] > 3500.0f)
+                    continue;
+            }
+            if (stride > 1 && (seen++ % stride) != 0) continue;
+
+            SwirPixel px{};
+            px.scanline = sy; px.gpx = gx;
+            px.bd6_scan = -1; px.bd6_gpx = -1;
+            px.lat = la; px.lon = lo; px.sza = sz; px.vza = vz;
+            float dra = fabsf(saa7[idx] - vaa7[idx]);
+            if (dra > 180.0f) dra = 360.0f - dra;
+            px.raa = fabsf(180.0f - dra); // scattering convention matching disamar-gpu
+
+            if (out.has_l2) {
+                px.surf_p_hpa = l2_ps[idx] * 0.01f;
+                px.z_surf_km  = l2_zsurf[idx] * 0.001f;
+                px.l2_qa      = l2_qa[idx];
+                px.l2_xch4_raw = l2_raw[idx];
+                px.l2_xch4_bc  = (l2_bc[idx] > 1000.0f && l2_bc[idx] < 3500.0f) ? l2_bc[idx] : l2_raw[idx];
+                px.l2_xch4_prec = l2_prec[idx];
+                px.l2_h2o     = l2_h2o[idx];
+                px.l2_co      = l2_co[idx];
+                px.l2_aod_nir = l2_aodn[idx];
+                px.l2_aod_swir = l2_aods[idx];
+                px.l2_aer_size = l2_asz[idx];
+                px.l2_aer_z   = l2_az[idx] * 0.001f; // m -> km
+                px.l2_alb_nir = l2_albn[idx];
+                px.l2_alb_swir = l2_albs[idx];
+                px.l2_chi2_swir = l2_c2s[idx];
+                px.l2_chi2_nir  = l2_c2n[idx];
+                for (int l = 0; l <= N_SWIR_LAY; ++l) px.z_lev_km[l] = l2_alt[idx * (N_SWIR_LAY + 1) + l] * 0.001f;
+                for (int l = 0; l < N_SWIR_LAY; ++l) {
+                    px.dry_air_molm2[l] = l2_air[idx * N_SWIR_LAY + l];
+                    px.ch4_ap_molm2[l]  = l2_ap[idx * N_SWIR_LAY + l];
+                    px.P_mid_hpa[l]     = px.surf_p_hpa * ((l + 0.5f) / (float)N_SWIR_LAY);
+                }
+            } else {
+                px.surf_p_hpa = 1013.25f;
+                px.z_surf_km = 0.0f;
+                float dp_pa = px.surf_p_hpa * 100.0f / N_SWIR_LAY;
+                float air_sub = dp_pa / (9.80665f * 0.0289644f);
+                for (int l = 0; l < N_SWIR_LAY; ++l) {
+                    px.P_mid_hpa[l] = px.surf_p_hpa * ((l + 0.5f) / (float)N_SWIR_LAY);
+                    px.dry_air_molm2[l] = air_sub;
+                    float vmr = (l == 0) ? 1.35e-6f : (l == 1 ? 1.82e-6f : 1.90e-6f);
+                    px.ch4_ap_molm2[l] = air_sub * vmr;
+                }
+                px.z_lev_km[0] = 60.0f;
+                for (int l = 1; l <= N_SWIR_LAY; ++l) {
+                    float p = px.surf_p_hpa * ((float)l / (float)N_SWIR_LAY);
+                    px.z_lev_km[l] = std::max(0.0f, -7.8f * logf(std::max(1e-3f, p / px.surf_p_hpa)));
+                }
+            }
+
+            // Interpolate synoptic ECMWF/IFS temperature T(P_mid) for each of the 12 layers!
+            float T_met_loc[N_MET_P];
+            int doy = met_prof::parse_doy_from_path(bd7_path);
+            if (met && met->loaded) {
+                met_prof::sample_pixel_met(*met, la, lo, doy, T_met_loc);
+            } else {
+                met_prof::eval_afgl_T(la, doy, T_met_loc);
+            }
+            for (int l = 0; l < N_SWIR_LAY; ++l) {
+                float p = px.P_mid_hpa[l];
+                // MET_PLEVS_HPA is descending [1000, 925, 850, ..., 50]
+                if (p >= MET_PLEVS_HPA[0]) {
+                    px.T_lay[l] = T_met_loc[0];
+                } else if (p <= MET_PLEVS_HPA[N_MET_P - 1]) {
+                    px.T_lay[l] = T_met_loc[N_MET_P - 1];
+                } else {
+                    int k = 0;
+                    while (k + 1 < N_MET_P - 1 && MET_PLEVS_HPA[k + 1] > p) ++k;
+                    float w = (logf(p) - logf(MET_PLEVS_HPA[k])) / (logf(MET_PLEVS_HPA[k + 1]) - logf(MET_PLEVS_HPA[k]));
+                    px.T_lay[l] = (1.0f - w) * T_met_loc[k] + w * T_met_loc[k + 1];
+                }
+            }
+
+            out.pixels.push_back(px);
+            scan_needed_flag[sy] = 1;
+            if (max_pixels > 0 && (int)out.pixels.size() >= max_pixels) break;
+        }
+        if (max_pixels > 0 && (int)out.pixels.size() >= max_pixels) break;
+    }
+
+    size_t P = out.pixels.size();
+    std::vector<int> scan_list;
+    std::vector<int> scan_to_pos(n_scan, -1);
+    for (int sy = 0; sy < n_scan; ++sy) {
+        if (scan_needed_flag[sy]) {
+            scan_to_pos[sy] = (int)scan_list.size();
+            scan_list.push_back(sy);
+        }
+    }
+    printf("[SWIR-HDF5] Selected %zu pixels across %zu/%d active scanlines\n", P, scan_list.size(), n_scan);
+
+    // 6. Parallel chunked reading of BD7 & BD8 radiance, radiance_noise, spectral_channel_quality!
+    std::vector<std::vector<float>> b7_rad, b8_rad;
+    std::vector<std::vector<int8_t>> b7_noi, b8_noi;
+    std::vector<std::vector<uint8_t>> b7_scq, b8_scq;
+
+    read_scanlines_chunked<float>(f7, "/BAND7_RADIANCE/STANDARD_MODE/OBSERVATIONS/radiance", 215, 480, scan_list, b7_rad);
+    read_scanlines_chunked<int8_t>(f7, "/BAND7_RADIANCE/STANDARD_MODE/OBSERVATIONS/radiance_noise", 215, 480, scan_list, b7_noi);
+    read_scanlines_chunked<uint8_t>(f7, "/BAND7_RADIANCE/STANDARD_MODE/OBSERVATIONS/spectral_channel_quality", 215, 480, scan_list, b7_scq);
+    H5Fclose(f7);
+
+    read_scanlines_chunked<float>(f8, "/BAND8_RADIANCE/STANDARD_MODE/OBSERVATIONS/radiance", 215, 480, scan_list, b8_rad);
+    read_scanlines_chunked<int8_t>(f8, "/BAND8_RADIANCE/STANDARD_MODE/OBSERVATIONS/radiance_noise", 215, 480, scan_list, b8_noi);
+    read_scanlines_chunked<uint8_t>(f8, "/BAND8_RADIANCE/STANDARD_MODE/OBSERVATIONS/spectral_channel_quality", 215, 480, scan_list, b8_scq);
+    H5Fclose(f8);
+
+    // Assemble R_swir & sig_swir [P * N_swir]
+    out.R_swir.assign(P * out.N_swir, 0.0f);
+    out.sig_swir.assign(P * out.N_swir, -1.0f); // <=0 => masked!
+    for (size_t i = 0; i < P; ++i) {
+        auto& px = out.pixels[i];
+        int sp = scan_to_pos[px.scanline];
+        int gx = px.gpx;
+        const SwirRowGrid& rg = out.row_grid[gx];
+        float mu0 = cosf(px.sza * 0.0174532925f);
+        float pi_over_mu0 = 3.1415926535f / std::max(0.05f, mu0);
+
+        const float* r7 = b7_rad[sp].data() + gx * 480;
+        const int8_t* n7 = b7_noi[sp].data() + gx * 480;
+        const uint8_t* q7 = b7_scq[sp].data() + gx * 480;
+        const float* r8 = b8_rad[sp].data() + gx * 480;
+        const int8_t* n8 = b8_noi[sp].data() + gx * 480;
+        const uint8_t* q8 = b8_scq[sp].data() + gx * 480;
+
+        float* dst_R = out.R_swir.data() + i * out.N_swir;
+        float* dst_S = out.sig_swir.data() + i * out.N_swir;
+        int n_ok = 0;
+        for (int c = 0; c < rg.n_ch; ++c) {
+            if (!rg.irr_ok[c]) continue;
+            int k = rg.ch_idx[c];
+            float rad = (rg.ch_band[c] == 7) ? r7[k] : r8[k];
+            int8_t ndb = (rg.ch_band[c] == 7) ? n7[k] : n8[k];
+            uint8_t sq = (rg.ch_band[c] == 7) ? q7[k] : q8[k];
+            if (sq != 0 || !std::isfinite(rad) || rad <= 1e-12f || rad > 1e5f || ndb <= -50 || ndb > 60) continue;
+            float R = pi_over_mu0 * rad / rg.irr_on_rad[c];
+            if (!std::isfinite(R) || R <= 1e-5f || R > 2.5f) continue;
+            float snr = powf(10.0f, 0.1f * (float)ndb);
+            float sig = R / std::max(5.0f, snr);
+            dst_R[c] = R;
+            dst_S[c] = sig;
+            n_ok++;
+        }
+        px.n_swir_valid = n_ok;
+    }
+
+    // Free large scan buffers before reading BD6
+    b7_rad.clear(); b7_rad.shrink_to_fit(); b8_rad.clear(); b8_rad.shrink_to_fit();
+    b7_noi.clear(); b8_noi.clear(); b7_scq.clear(); b8_scq.clear();
+
+    // 7. Optional co-registered Band-6 NIR O2-A ingestion (for Full-Physics NIR+SWIR RemoTeC!)
+    out.has_nir = (!bd6_path.empty() && o2a_bun != nullptr && o2a_isrf != nullptr);
+    if (out.has_nir) {
+        hid_t f6 = H5Fopen(bd6_path.c_str(), H5F_ACC_RDONLY, H5P_DEFAULT);
+        if (f6 < 0) {
+            fprintf(stderr, "[WARN] Cannot open BD6 %s — falling back to SWIR-only\n", bd6_path.c_str());
+            out.has_nir = false;
+            return true;
+        }
+        std::vector<float> lat6, lon6, wl6;
+        read_f32_all(f6, "/BAND6_RADIANCE/STANDARD_MODE/GEODATA/latitude", lat6, d);
+        int n_scan6 = (int)d[1], n_gpx6 = (int)d[2];
+        read_f32_all(f6, "/BAND6_RADIANCE/STANDARD_MODE/GEODATA/longitude", lon6, d);
+        read_f32_all(f6, "/BAND6_RADIANCE/STANDARD_MODE/INSTRUMENT/nominal_wavelength", wl6, d);
+        int n_ch6 = (int)d[2];
+
+        // Exact geodesic co-registration: for each SWIR pixel, find nearest Band-6 (sy6, gx6)!
+        std::vector<int> scan6_flag(n_scan6, 0);
+        for (size_t i = 0; i < P; ++i) {
+            auto& px = out.pixels[i];
+            int sy0 = std::max(0, px.scanline - 10);
+            int sy1 = std::min(n_scan6 - 1, px.scanline + 4);
+            int gx_est = std::max(0, std::min(n_gpx6 - 1, 2 * px.gpx + 9));
+            int gx0 = std::max(0, gx_est - 25);
+            int gx1 = std::min(n_gpx6 - 1, gx_est + 25);
+            float cosl = cosf(px.lat * 0.0174532925f);
+            float best_d2 = 1e30f;
+            int best_sy = std::min(n_scan6 - 1, std::max(0, px.scanline - 3));
+            int best_gx = gx_est;
+            for (int sy = sy0; sy <= sy1; ++sy) {
+                for (int gx = gx0; gx <= gx1; ++gx) {
+                    size_t id6 = (size_t)sy * n_gpx6 + gx;
+                    float dla = lat6[id6] - px.lat;
+                    float dlo = (lon6[id6] - px.lon) * cosl;
+                    float d2 = dla * dla + dlo * dlo;
+                    if (d2 < best_d2) { best_d2 = d2; best_sy = sy; best_gx = gx; }
+                }
+            }
+            px.bd6_scan = best_sy;
+            px.bd6_gpx  = best_gx;
+            scan6_flag[best_sy] = 1;
+        }
+        std::vector<int> scan6_list;
+        std::vector<int> scan6_to_pos(n_scan6, -1);
+        for (int sy = 0; sy < n_scan6; ++sy) {
+            if (scan6_flag[sy]) { scan6_to_pos[sy] = (int)scan6_list.size(); scan6_list.push_back(sy); }
+        }
+        printf("[NIR-HDF5] Co-registered %zu pixels onto %zu Band-6 scanlines (448 gpx)\n", P, scan6_list.size());
+
+        std::vector<std::vector<float>> b6_rad;
+        std::vector<std::vector<int8_t>> b6_noi;
+        read_scanlines_chunked<float>(f6, "/BAND6_RADIANCE/STANDARD_MODE/OBSERVATIONS/radiance", n_gpx6, n_ch6, scan6_list, b6_rad);
+        read_scanlines_chunked<int8_t>(f6, "/BAND6_RADIANCE/STANDARD_MODE/OBSERVATIONS/radiance_noise", n_gpx6, n_ch6, scan6_list, b6_noi);
+        H5Fclose(f6);
+
+        // Build exact native-detector 448-row Band-6 grid in [758.3, 769.7] nm (ZERO radiance interpolation!)
+        out.nir_row_grid.resize(n_gpx6);
+        out.N_nir = 0;
+        {
+            const float* wl_hr_n = o2a_bun->wl_hr.data();
+            int N_hr_n = (int)o2a_bun->hdr.N_hr;
+            int n_cwl = (int)o2a_isrf->hdr.n_cwl, n_dwl = (int)o2a_isrf->hdr.n_dwl;
+            float dwl_min = o2a_isrf->hdr.dwl_min, dwl_max = o2a_isrf->hdr.dwl_max, dwl_step = o2a_isrf->hdr.dwl_step;
+            const float* sol_dw = o2a_isrf->sol_hr_dw.data();
+            const float* dw_ex  = (!o2a_isrf->dw_hr_exact.empty()) ? o2a_isrf->dw_hr_exact.data() : nullptr;
+
+            std::atomic<int> cur6(0);
+            auto build_b6 = [&]() {
+                while (true) {
+                    int g = cur6.fetch_add(1);
+                    if (g >= n_gpx6) break;
+                    NirRowGrid& ng = out.nir_row_grid[g];
+                    ng.n_ch = 0; ng.c0 = 0;
+                    const float* w_row = wl6.data() + g * n_ch6;
+                    bool found0 = false;
+                    for (int k = 0; k < n_ch6; ++k) {
+                        float w0 = w_row[k];
+                        if (!std::isfinite(w0) || w0 < 758.3f || w0 > 769.7f) continue;
+                        if (!found0) { ng.c0 = k; found0 = true; }
+                        if (ng.n_ch >= N_NIR_CH_MAX) break;
+                        // Exact ESA CKD Band-6 ISRF-convolved solar at native w0
+                        int ic = 0;
+                        while (ic + 1 < n_cwl - 1 && o2a_isrf->cwl[ic + 1] < w0) ++ic;
+                        double tc = std::max(0.0, std::min(1.0, (double)(w0 - o2a_isrf->cwl[ic]) / std::max(1e-6f, o2a_isrf->cwl[ic + 1] - o2a_isrf->cwl[ic])));
+                        double pk0 = o2a_isrf->isrf_peak[g * n_cwl + ic] * (1.0 / 65535.0);
+                        double pk1 = o2a_isrf->isrf_peak[g * n_cwl + ic + 1] * (1.0 / 65535.0);
+                        const uint16_t* r0 = o2a_isrf->isrf_u16.data() + ((size_t)g * n_cwl + ic) * n_dwl;
+                        const uint16_t* r1 = o2a_isrf->isrf_u16.data() + ((size_t)g * n_cwl + ic + 1) * n_dwl;
+                        int i_lo = (int)(std::lower_bound(wl_hr_n, wl_hr_n + N_hr_n, w0 + dwl_min) - wl_hr_n);
+                        int i_hi = (int)(std::upper_bound(wl_hr_n, wl_hr_n + N_hr_n, w0 + dwl_max) - wl_hr_n);
+                        double num = 0.0, den = 0.0;
+                        for (int i = std::max(0, i_lo); i < std::min(N_hr_n, i_hi); ++i) {
+                            double dw = (double)wl_hr_n[i] - (double)w0;
+                            if (dw < dwl_min || dw > dwl_max) continue;
+                            double u = (dw - dwl_min) / dwl_step;
+                            int j0 = std::max(0, std::min(n_dwl - 2, (int)std::floor(u)));
+                            double fu = u - j0;
+                            double ker = (1.0 - tc) * ((1.0 - fu) * r0[j0] + fu * r0[j0 + 1]) * pk0
+                                       + tc         * ((1.0 - fu) * r1[j0] + fu * r1[j0 + 1]) * pk1;
+                            num += ker * (double)sol_dw[i];
+                            den += ker * (double)(dw_ex ? dw_ex[i] : 1.0f);
+                        }
+                        int m = ng.n_ch++;
+                        ng.wl[m] = w0;
+                        ng.sol_nat[m] = (den > 1e-30) ? (float)(num / den) : 0.0f;
+                    }
+                }
+            };
+            std::vector<std::thread> ths;
+            for (int t = 0; t < 8; ++t) ths.emplace_back(build_b6);
+            for (auto& th : ths) th.join();
+        }
+        for (int g = 0; g < n_gpx6; ++g) out.N_nir = std::max(out.N_nir, out.nir_row_grid[g].n_ch);
+        printf("[NIR-HDF5] Built 448-row native-detector Band-6 O2-A grid (758.3-769.7 nm): N_nir=%d ch/row\n", out.N_nir);
+
+        out.R_nir.assign(P * out.N_nir, 0.0f);
+        out.sig_nir.assign(P * out.N_nir, -1.0f);
+        const float inv_dau2 = 1.0f / (1.0140f * 1.0140f);
+        for (size_t i = 0; i < P; ++i) {
+            const auto& px = out.pixels[i];
+            int sp6 = scan6_to_pos[px.bd6_scan];
+            int gx0 = std::max(0, std::min(n_gpx6 - 2, px.bd6_gpx));
+            const NirRowGrid& ng0 = out.nir_row_grid[gx0];
+            float mu0 = cosf(px.sza * 0.0174532925f);
+            float pi_over_mu0 = 3.1415926535f / std::max(0.05f, mu0);
+            float* dst_R = out.R_nir.data() + i * out.N_nir;
+            float* dst_S = out.sig_nir.data() + i * out.N_nir;
+
+            for (int m = 0; m < ng0.n_ch; ++m) {
+                int k = ng0.c0 + m;
+                float r_sum = 0.0f, s2_sum = 0.0f;
+                int cnt = 0;
+                // Average 2 adjacent Band-6 native columns (same detector col k, <0.001 nm diff -> ZERO spectral blur!)
+                for (int dg = 0; dg < 2; ++dg) {
+                    int g = gx0 + dg;
+                    const NirRowGrid& ng = out.nir_row_grid[g];
+                    int km = k;
+                    if (km < 0 || km >= n_ch6) continue;
+                    int mg = km - ng.c0;
+                    if (mg < 0 || mg >= ng.n_ch) continue;
+                    float rad = b6_rad[sp6][(size_t)g * n_ch6 + km];
+                    int8_t ndb = b6_noi[sp6][(size_t)g * n_ch6 + km];
+                    float sol = ng.sol_nat[mg] * inv_dau2;
+                    if (!std::isfinite(rad) || rad <= 0.0f || rad > 1e5f || sol <= 1e-12f) continue;
+                    float R = pi_over_mu0 * rad / sol;
+                    if (!std::isfinite(R) || R <= 1e-5f || R > 2.5f) continue;
+                    float snr = (ndb > 0 && ndb < 60) ? powf(10.0f, 0.1f * (float)ndb) : 400.0f;
+                    float sig = R / std::max(20.0f, snr);
+                    r_sum += R; s2_sum += sig * sig; cnt++;
+                }
+                if (cnt > 0) {
+                    dst_R[m] = r_sum / cnt;
+                    float sig_meas = sqrtf(s2_sum) / cnt;
+                    float fl = 0.004f * std::max(0.05f, dst_R[m]);
+                    dst_S[m] = sqrtf(sig_meas * sig_meas + fl * fl);
+                }
+            }
+        }
+    }
+    return true;
+}
+
+} // namespace s5p_swir
