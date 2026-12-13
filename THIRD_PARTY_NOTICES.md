@@ -22,7 +22,14 @@ It does not redistribute third-party satellite data, spectroscopic databases, or
 5. **Natural Earth 1:50m Coastlines & Borders** (used for figure rendering):
    - Source: Natural Earth (`https://www.naturalearthdata.com/`), Public Domain.
 
-6. **Scientific Methodology References**:
+6. **TCCON GGG2020 Ground-Truth Validation Data** (Lamont, Park Falls, Karlsruhe, Sodankylä, Wollongong):
+   - Source: Total Carbon Column Observing Network (TCCON) Data Archive, hosted by CaltechDATA (`https://tccondata.org/`), CC-BY-4.0.
+   - Reference: Wunch, D., et al. (2011), *The Total Carbon Column Observing Network*, Phil. Trans. R. Soc. A 369, 2087–2112.
+
+7. **NOAA ETOPO1 Global Relief Model** (`0.05°` resampled DEM used in `--standalone-l1b` mode):
+   - Source: NOAA National Centers for Environmental Information via CoastWatch ERDDAP, Public Domain (US Government work).
+
+8. **Scientific Methodology References**:
    - Butz, A., et al. (2012), *Remote sensing of atmospheric CH4 and CO2 using RemoTeC*, Atmos. Meas. Tech. 5, 1989–2008.
    - Hu, H., et al. (2016), *The operational methane retrieval algorithm for TROPOMI*, Atmos. Meas. Tech. 9, 5423–5440.
    - Lorente, A., et al. (2021), *Methane retrieved from TROPOMI: improvement of the data product and validation of the first 2 years of measurements*, Atmos. Meas. Tech. 14, 665–684.

@@ -6,6 +6,7 @@ bin/
 # Orbit data, NetCDF products, extracted caches & large outputs
 data/orbits/
 data/hitran/
+data/tccon/
 data/*.metbin
 cache/
 out/*.ch4out

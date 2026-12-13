@@ -155,4 +155,108 @@ inline void sample_pixel_met(
     if (elev_opt) *elev_opt = 0.0f;
 }
 
+// High-resolution global ETOPO1 DEM + land mask ("DEM1" binary from fetch_dem.py)
+static constexpr uint32_t DEM_MAGIC = 0x314D4544u; // "DEM1"
+struct DemGrid {
+    bool loaded = false;
+    int n_lat = 0, n_lon = 0;
+    float lat0 = -90.0f, dlat = 0.05f, lon0 = -180.0f, dlon = 0.05f;
+    std::vector<int16_t> elev_m; // [n_lat * n_lon] meters (>0 => land)
+};
+
+inline bool load_dembin(const std::string& path, DemGrid& d) {
+    FILE* f = fopen(path.c_str(), "rb");
+    if (!f) return false;
+    uint32_t hu[4]; float hf[4];
+    if (fread(hu, sizeof(uint32_t), 4, f) != 4 || fread(hf, sizeof(float), 4, f) != 4) {
+        fclose(f); return false;
+    }
+    if (hu[0] != DEM_MAGIC || hu[1] != 1) { fclose(f); return false; }
+    d.n_lat = (int)hu[2]; d.n_lon = (int)hu[3];
+    d.lat0 = hf[0]; d.dlat = hf[1]; d.lon0 = hf[2]; d.dlon = hf[3];
+    size_t n2 = (size_t)d.n_lat * d.n_lon;
+    d.elev_m.resize(n2);
+    bool ok = (fread(d.elev_m.data(), sizeof(int16_t), n2, f) == n2);
+    fclose(f);
+    d.loaded = ok;
+    if (ok) {
+        printf("[DEM] Loaded %s: %dx%d (%.3f deg resolution)\n", path.c_str(), d.n_lat, d.n_lon, d.dlat);
+    }
+    return ok;
+}
+
+inline float sample_dem_m(const DemGrid& d, float lat, float lon, bool* is_land_opt = nullptr) {
+    float fi = std::max(0.0f, std::min((float)(d.n_lat - 1) - 1e-5f, (lat - d.lat0) / d.dlat));
+    float fj = std::max(0.0f, std::min((float)(d.n_lon - 1) - 1e-5f, (lon - d.lon0) / d.dlon));
+    int i0 = (int)fi, j0 = (int)fj;
+    int i1 = std::min(d.n_lat - 1, i0 + 1), j1 = std::min(d.n_lon - 1, j0 + 1);
+    float wi = fi - i0, wj = fj - j0;
+    float e00 = (float)d.elev_m[(size_t)i0 * d.n_lon + j0];
+    float e01 = (float)d.elev_m[(size_t)i0 * d.n_lon + j1];
+    float e10 = (float)d.elev_m[(size_t)i1 * d.n_lon + j0];
+    float e11 = (float)d.elev_m[(size_t)i1 * d.n_lon + j1];
+    if (is_land_opt) {
+        int ic = (wi >= 0.5f) ? i1 : i0;
+        int jc = (wj >= 0.5f) ? j1 : j0;
+        *is_land_opt = (d.elev_m[(size_t)ic * d.n_lon + jc] > 0);
+    }
+    return (1.0f - wi) * ((1.0f - wj) * e00 + wj * e01) + wi * ((1.0f - wj) * e10 + wj * e11);
+}
+
+// Convert coarse synoptic met (sp, elev) -> smooth MSLP -> exact hypsometric Ps at high-res DEM elevation!
+inline void sample_pixel_hypsometric(
+    const MetGrid* g, const DemGrid* dem, float lat, float lon, int doy,
+    float T_out[N_MET_P], float& ps_hpa_out, float& z_km_out
+) {
+    float mslp = 1013.25f;
+    float sp_fb = 1013.25f, el_fb = 0.0f;
+    if (g && g->loaded) {
+        float fi = (lat - g->lat0) / g->dlat;
+        float fj = (lon - g->lon0) / g->dlon;
+        if (fi >= -0.5f && fi <= (float)(g->n_lat - 1) + 0.5f &&
+            fj >= -0.5f && fj <= (float)(g->n_lon - 1) + 0.5f) {
+            fi = std::max(0.0f, std::min((float)(g->n_lat - 1) - 1e-5f, fi));
+            fj = std::max(0.0f, std::min((float)(g->n_lon - 1) - 1e-5f, fj));
+            int i0 = (int)fi, j0 = (int)fj;
+            int i1 = std::min(g->n_lat - 1, i0 + 1), j1 = std::min(g->n_lon - 1, j0 + 1);
+            float wi = fi - i0, wj = fj - j0;
+            float w[4] = {(1.0f - wi) * (1.0f - wj), (1.0f - wi) * wj, wi * (1.0f - wj), wi * wj};
+            size_t ids[4] = {(size_t)i0 * g->n_lon + j0, (size_t)i0 * g->n_lon + j1,
+                             (size_t)i1 * g->n_lon + j0, (size_t)i1 * g->n_lon + j1};
+            for (int k = 0; k < N_MET_P; ++k) {
+                T_out[k] = w[0] * g->T[ids[0] * N_MET_P + k] + w[1] * g->T[ids[1] * N_MET_P + k] +
+                           w[2] * g->T[ids[2] * N_MET_P + k] + w[3] * g->T[ids[3] * N_MET_P + k];
+            }
+            // Reduce each corner's surface_pressure to smooth MSLP using its own terrain height & T_surf!
+            mslp = 0.0f; sp_fb = 0.0f; el_fb = 0.0f;
+            for (int c = 0; c < 4; ++c) {
+                float Tc = std::max(220.0f, std::min(325.0f, g->T[ids[c] * N_MET_P + 0]));
+                float zc = std::max(-0.5f, g->elev[ids[c]]);
+                // Standard lapse-adjusted column-mean temperature between z=0 and z=zc
+                float Tbar = std::max(210.0f, Tc - 0.5f * 6.5f * zc);
+                float mslp_c = g->sp[ids[c]] * expf(zc / (0.02927f * Tbar));
+                mslp  += w[c] * mslp_c;
+                sp_fb += w[c] * g->sp[ids[c]];
+                el_fb += w[c] * zc;
+            }
+        } else {
+            eval_afgl_T(lat, doy, T_out);
+        }
+    } else {
+        eval_afgl_T(lat, doy, T_out);
+    }
+
+    if (dem && dem->loaded) {
+        float zm = sample_dem_m(*dem, lat, lon);
+        z_km_out = std::max(0.0f, zm * 1e-3f);
+        float T0 = std::max(220.0f, std::min(325.0f, T_out[0]));
+        float Tbar = T0 - 0.5f * 6.5f * z_km_out; // sea-level T0 reduced to mean column T
+        // Wait: T_out[0] is T at 1000 hPa (~sea level), so Tbar = T_out[0] - 0.5*6.5*z_km!
+        ps_hpa_out = std::max(450.0f, std::min(1060.0f, mslp * expf(-z_km_out / (0.02927f * std::max(210.0f, Tbar)))));
+    } else {
+        z_km_out = std::max(0.0f, el_fb);
+        ps_hpa_out = std::max(450.0f, std::min(1060.0f, sp_fb));
+    }
+}
+
 } // namespace met_prof

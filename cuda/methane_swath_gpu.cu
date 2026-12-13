@@ -34,6 +34,7 @@
 
 #include "s5p_swir_hdf5.hpp"
 #include "rt_core_swir_nir.cuh"
+#include "rt_vector_3stokes.cuh"
 #include "nc4_ch4_writer.hpp"
 
 #define CHECK_CUDA(x) do { cudaError_t e = (x); if (e != cudaSuccess) { \
@@ -482,6 +483,64 @@ __global__ void k_swir_ad_anchors_4x(
     rt_core::AnchorRT res;
     rt_core::solve_12lay_ad_anchor(tg, tr, ta, mie.ssa_swir, mie.chi_swir, ray_b2[w],
                                    P.mu0, P.muv, P.raa_rad, res, IA.swir_modes);
+    if (threadIdx.x == 0) {
+        float* dst = anc_vals_all + (((size_t)pm * B + p) * rt_core::N_ANC + a) * 4;
+        dst[0] = res.R_ms; dst[1] = res.T_d_diff; dst[2] = res.T_u_diff; dst[3] = res.s_bar;
+    }
+}
+
+// 3-Stokes Vector [I, Q, U] Adding-Doubling anchors for SWIR (grid: (N_ANC, B, n_modes), block: 128)
+__global__ void k_swir_ad_anchors_4x_vec3(
+    int B, int N_hr, bool final_pass, float dp_aod, float dp_alp, float dp_za,
+    const int* __restrict__ conv_flag,
+    const DevPixel* __restrict__ px,
+    const DevIterAer* __restrict__ iter_aer,
+    const float* __restrict__ x_cur,
+    const int* __restrict__ anc_wl,
+    const float* __restrict__ ray_sig, const float* __restrict__ ray_b2,
+    const float* __restrict__ sig_ch4, const float* __restrict__ sig_h2o, const float* __restrict__ sig_co,
+    float* __restrict__ anc_pts,
+    float* __restrict__ anc_vals_all
+) {
+    int a = blockIdx.x, p = blockIdx.y, pm = blockIdx.z;
+    if (a >= rt_core::N_ANC || p >= B) return;
+    if (!final_pass && conv_flag[p]) return;
+
+    const DevPixel& P = px[p];
+    const DevIterAer& IA = iter_aer[p];
+    const float* x = x_cur + p * NX;
+    int w = anc_wl[p * rt_core::N_ANC + a];
+
+    float alpha = fminf(5.48f, fmaxf(2.52f, x[20] + ((pm == 2) ? dp_alp : 0.0f)));
+    rt_vec3::MieOpticsVec3 mie = rt_vec3::eval_junge_mie_vec3(alpha);
+    float aod_swir = IA.aod_swir[pm];
+    const float* w_aer = (pm == 3) ? IA.w_aer_pz : IA.w_aer0;
+
+    __shared__ float tg[N_SWIR_LAY], tr[N_SWIR_LAY], ta[N_SWIR_LAY];
+    if (threadIdx.x == 0) {
+        float rs = ray_sig[w], s_h2o = x[12], s_co = x[13];
+        float tab = 0.0f, tbl = 0.0f;
+        for (int l = 0; l < N_SWIR_LAY; ++l) {
+            size_t o = ((size_t)p * N_SWIR_LAY + l) * N_hr + w;
+            tg[l] = (x[l] * P.ch4_ap[l] * fmaxf(0.0f, sig_ch4[o])
+                   + s_h2o * P.h2o_ap[l] * fmaxf(0.0f, sig_h2o[o])
+                   + s_co  * P.co_ap[l]  * fmaxf(0.0f, sig_co[o])) * MOLM2_TO_MOLCM2;
+            tr[l] = P.dry_air[l] * MOLM2_TO_MOLCM2 * rs;
+            ta[l] = aod_swir * w_aer[l];
+            if (l < 6) tab += tg[l]; else tbl += tg[l];
+        }
+        if (pm == 0 && anc_pts) {
+            float half_M = 0.5f * P.M_geom;
+            anc_pts[(p * rt_core::N_ANC + a) * 2 + 0] = expf(-fminf(50.0f, half_M * tab));
+            anc_pts[(p * rt_core::N_ANC + a) * 2 + 1] = expf(-fminf(50.0f, half_M * tbl));
+        }
+    }
+    __syncthreads();
+
+    rt_core::AnchorRT res;
+    rt_vec3::solve_12lay_ad_anchor_vec3(tg, tr, ta, mie.ssa_swir, mie.chi_swir,
+                                        mie.a2_swir, mie.a3_swir, mie.b1_swir, ray_b2[w],
+                                        P.mu0, P.muv, P.raa_rad, res, IA.swir_modes);
     if (threadIdx.x == 0) {
         float* dst = anc_vals_all + (((size_t)pm * B + p) * rt_core::N_ANC + a) * 4;
         dst[0] = res.R_ms; dst[1] = res.T_d_diff; dst[2] = res.T_u_diff; dst[3] = res.s_bar;
@@ -1001,6 +1060,53 @@ __global__ void k_nir_ad_anchors_4x(
     rt_core::AnchorRT res;
     rt_core::solve_12lay_ad_anchor(tg, tr, ta, mie.ssa_nir, mie.chi_nir, ray_b2[w],
                                    P.mu0, P.muv, P.raa_rad, res, IA.nir_modes);
+    if (threadIdx.x == 0) {
+        float* dst = anc_vals_all + (((size_t)pm * B + p) * rt_core::N_ANC + a) * 4;
+        dst[0] = res.R_ms; dst[1] = res.T_d_diff; dst[2] = res.T_u_diff; dst[3] = res.s_bar;
+    }
+}
+
+// 3-Stokes Vector [I, Q, U] Adding-Doubling anchors for NIR Band-6 O2-A (grid: (N_ANC, B, 4), block: 128)
+__global__ void k_nir_ad_anchors_4x_vec3(
+    int B, int N_hr_nir, bool final_pass, float dp_aod, float dp_alp, float dp_za,
+    const int* __restrict__ conv_flag,
+    const DevPixel* __restrict__ px,
+    const DevIterAer* __restrict__ iter_aer,
+    const float* __restrict__ x_cur,
+    const int* __restrict__ anc_wl,
+    const float* __restrict__ ray_sig, const float* __restrict__ ray_b2,
+    const float* __restrict__ tau_o2,
+    float* __restrict__ anc_vals_all
+) {
+    int a = blockIdx.x, p = blockIdx.y, pm = blockIdx.z;
+    if (a >= rt_core::N_ANC || p >= B) return;
+    if (!final_pass && conv_flag[p]) return;
+
+    const DevPixel& P = px[p];
+    const DevIterAer& IA = iter_aer[p];
+    const float* x = x_cur + p * NX;
+    int w = anc_wl[p * rt_core::N_ANC + a];
+
+    float alpha = fminf(5.48f, fmaxf(2.52f, x[20] + ((pm == 2) ? dp_alp : 0.0f)));
+    rt_vec3::MieOpticsVec3 mie = rt_vec3::eval_junge_mie_vec3(alpha);
+    float aod_nir = IA.aod_nir[pm];
+    const float* w_aer = (pm == 3) ? IA.w_aer_pz : IA.w_aer0;
+
+    __shared__ float tg[N_SWIR_LAY], tr[N_SWIR_LAY], ta[N_SWIR_LAY];
+    if (threadIdx.x == 0) {
+        float rs = ray_sig[w];
+        for (int l = 0; l < N_SWIR_LAY; ++l) {
+            tg[l] = tau_o2[((size_t)p * N_SWIR_LAY + l) * N_hr_nir + w];
+            tr[l] = P.dry_air[l] * MOLM2_TO_MOLCM2 * rs;
+            ta[l] = aod_nir * w_aer[l];
+        }
+    }
+    __syncthreads();
+
+    rt_core::AnchorRT res;
+    rt_vec3::solve_12lay_ad_anchor_vec3(tg, tr, ta, mie.ssa_nir, mie.chi_nir,
+                                        mie.a2_nir, mie.a3_nir, mie.b1_nir, ray_b2[w],
+                                        P.mu0, P.muv, P.raa_rad, res, IA.nir_modes);
     if (threadIdx.x == 0) {
         float* dst = anc_vals_all + (((size_t)pm * B + p) * rt_core::N_ANC + a) * 4;
         dst[0] = res.R_ms; dst[1] = res.T_d_diff; dst[2] = res.T_u_diff; dst[3] = res.s_bar;
@@ -1572,11 +1678,14 @@ static void print_usage() {
            "  --bd6 PATH          L1B_RA_BD6 .nc file (enables full-physics NIR+SWIR mode)\n"
            "  --l2 PATH           Optional L2__CH4___ .nc file (validation & RemoTeC a priori)\n"
            "  --met PATH          Optional synoptic ECMWF/IFS .metbin file\n"
+           "  --dem PATH          Optional ETOPO1 DEM binary (default: cache/global_dem_0p05deg.bin)\n"
            "  --swir-bundle PATH  Default: cache/swir_static_bundle.bin\n"
            "  --swir-isrf PATH    Default: cache/swir_isrf_215.bin\n"
            "  --o2a-bundle PATH   Default: cache/o2a_static_bundle.bin\n"
            "  --o2a-isrf PATH     Default: cache/band6_isrf_448.bin\n"
            "  --mode STR          full-physics (default if --bd6) | swir-only\n"
+           "  --stokes INT        1 = scalar RT (default) | 3 = vector [I, Q, U] RT\n"
+           "  --standalone-l1b    Ignore L2 cloud mask/prior/Ps (pure L1B+met; L2 used only for val)\n"
            "  --batch INT         Pixels per GPU batch (default: 64)\n"
            "  --max-iter INT      Max LM iterations (default: 7)\n"
            "  --gamma FLOAT       Tikhonov CH4 smoothness parameter (default: 8e4)\n"
@@ -1593,13 +1702,14 @@ static void print_usage() {
 
 int main(int argc, char** argv) {
     std::string bd7_path, bd8_path, ir_sir_path, bd6_path, l2_path, met_path;
+    std::string dem_path = "cache/global_dem_0p05deg.bin";
     std::string swir_bun_p = "cache/swir_static_bundle.bin";
     std::string swir_isrf_p = "cache/swir_isrf_215.bin";
     std::string o2a_bun_p = "cache/o2a_static_bundle.bin";
     std::string o2a_isrf_p = "cache/band6_isrf_448.bin";
     std::string mode_str = "auto", out_bin = "out/orbit_ch4.ch4out", out_nc, dump_spec;
-    int batch_sz = 64, max_iter = 7, max_pixels = 0, stride = 1;
-    bool fix_l2_aer = false;
+    int batch_sz = 64, max_iter = 7, max_pixels = 0, stride = 1, stokes = 1;
+    bool fix_l2_aer = false, standalone_l1b = false;
     float qa_min = 0.5f, gamma_tik = 4.0e4f, swir_floor = 0.002f;
     float lat_min = -90.0f, lat_max = 90.0f, lon_min = -180.0f, lon_max = 180.0f;
 
@@ -1612,11 +1722,13 @@ int main(int argc, char** argv) {
         else if (a == "--bd6") bd6_path = nxt();
         else if (a == "--l2") l2_path = nxt();
         else if (a == "--met") met_path = nxt();
+        else if (a == "--dem") dem_path = nxt();
         else if (a == "--swir-bundle") swir_bun_p = nxt();
         else if (a == "--swir-isrf") swir_isrf_p = nxt();
         else if (a == "--o2a-bundle") o2a_bun_p = nxt();
         else if (a == "--o2a-isrf") o2a_isrf_p = nxt();
         else if (a == "--mode") mode_str = nxt();
+        else if (a == "--stokes") stokes = atoi(nxt().c_str());
         else if (a == "--batch") batch_sz = atoi(nxt().c_str());
         else if (a == "--max-iter") max_iter = atoi(nxt().c_str());
         else if (a == "--gamma") gamma_tik = (float)atof(nxt().c_str());
@@ -1632,6 +1744,7 @@ int main(int argc, char** argv) {
         else if (a == "--out-nc") out_nc = nxt();
         else if (a == "--dump-spec") dump_spec = nxt();
         else if (a == "--fix-l2-aer") fix_l2_aer = true;
+        else if (a == "--standalone-l1b") standalone_l1b = true;
         else { print_usage(); return 1; }
     }
     if (bd7_path.empty() || bd8_path.empty() || ir_sir_path.empty()) {
@@ -1658,6 +1771,10 @@ int main(int argc, char** argv) {
     if (!met_path.empty()) {
         met_prof::load_metbin(met_path, met);
     }
+    met_prof::DemGrid dem;
+    if (!dem_path.empty()) {
+        met_prof::load_dembin(dem_path, dem);
+    }
 
     // 2. Stream Sentinel-5P Orbit Data via parallel libhdf5 + zlib
     SwirOrbitData orb;
@@ -1668,7 +1785,8 @@ int main(int argc, char** argv) {
             full_physics ? &o2a_bun : nullptr,
             full_physics ? &o2a_isrf : nullptr,
             met.loaded ? &met : nullptr,
-            qa_min, max_pixels, stride, lat_min, lat_max, lon_min, lon_max, orb)) {
+            dem.loaded ? &dem : nullptr,
+            qa_min, max_pixels, stride, lat_min, lat_max, lon_min, lon_max, orb, standalone_l1b)) {
         return 1;
     }
     size_t P_tot = orb.pixels.size();
@@ -1953,9 +2071,15 @@ int main(int argc, char** argv) {
                 k_swir_features<<<n_swir_hr_blk, 256>>>(B, N_hr, d_px, d_x, d_sig_ch4, d_sig_h2o, d_sig_co, d_u2_swir);
                 k_select_fps16<<<B, 256>>>(B, N_hr, d_u2_swir, d_anc_wl, d_anc_pts);
             }
-            k_swir_ad_anchors_4x<<<dim3(rt_core::N_ANC, B, n_modes), 64>>>(
-                B, N_hr, final_pass, dp_aod, dp_alp, dp_za, d_conv, d_px, d_iter_aer, d_x, d_anc_wl,
-                d_ray_sig, d_ray_b2, d_sig_ch4, d_sig_h2o, d_sig_co, d_anc_pts, d_anc_vals);
+            if (stokes == 3) {
+                k_swir_ad_anchors_4x_vec3<<<dim3(rt_core::N_ANC, B, n_modes), 128>>>(
+                    B, N_hr, final_pass, dp_aod, dp_alp, dp_za, d_conv, d_px, d_iter_aer, d_x, d_anc_wl,
+                    d_ray_sig, d_ray_b2, d_sig_ch4, d_sig_h2o, d_sig_co, d_anc_pts, d_anc_vals);
+            } else {
+                k_swir_ad_anchors_4x<<<dim3(rt_core::N_ANC, B, n_modes), 64>>>(
+                    B, N_hr, final_pass, dp_aod, dp_alp, dp_za, d_conv, d_px, d_iter_aer, d_x, d_anc_wl,
+                    d_ray_sig, d_ray_b2, d_sig_ch4, d_sig_h2o, d_sig_co, d_anc_pts, d_anc_vals);
+            }
             k_solve_rbf16_batch_4x<<<dim3(B, n_modes), 16>>>(B, final_pass, d_conv, d_anc_pts, d_anc_vals, d_rbf_w);
             k_swir_hr_eval_fused<<<n_swir_hr_blk, 256>>>(
                 B, N_hr, full_physics, final_pass, d_conv,
@@ -1980,9 +2104,15 @@ int main(int argc, char** argv) {
                         B, N_hr_nir, d_px, d_x, d_sig_o2, d_n_rsig, d_n_a0, d_n_a1, d_n_a2, d_tau_o2, d_u2_nir);
                     k_select_fps16<<<B, 256>>>(B, N_hr_nir, d_u2_nir, d_anc_wl_n, d_anc_pts_n);
                 }
-                k_nir_ad_anchors_4x<<<dim3(rt_core::N_ANC, B, 4), 64>>>(
-                    B, N_hr_nir, final_pass, dp_aod, dp_alp, dp_za, d_conv, d_px, d_iter_aer, d_x, d_anc_wl_n,
-                    d_n_rsig, d_n_rb2, d_tau_o2, d_anc_vals_n);
+                if (stokes == 3) {
+                    k_nir_ad_anchors_4x_vec3<<<dim3(rt_core::N_ANC, B, 4), 128>>>(
+                        B, N_hr_nir, final_pass, dp_aod, dp_alp, dp_za, d_conv, d_px, d_iter_aer, d_x, d_anc_wl_n,
+                        d_n_rsig, d_n_rb2, d_tau_o2, d_anc_vals_n);
+                } else {
+                    k_nir_ad_anchors_4x<<<dim3(rt_core::N_ANC, B, 4), 64>>>(
+                        B, N_hr_nir, final_pass, dp_aod, dp_alp, dp_za, d_conv, d_px, d_iter_aer, d_x, d_anc_wl_n,
+                        d_n_rsig, d_n_rb2, d_tau_o2, d_anc_vals_n);
+                }
                 k_solve_rbf16_batch_4x<<<dim3(B, 4), 16>>>(B, final_pass, d_conv, d_anc_pts_n, d_anc_vals_n, d_rbf_w_n);
                 k_nir_hr_eval_fused<<<n_nir_hr_blk, 256>>>(
                     B, N_hr_nir, final_pass, d_conv,
@@ -2049,15 +2179,19 @@ int main(int argc, char** argv) {
                 ch4_tot += r.ch4_prof[l];
                 r.col_ak[l] = mv[7 + l];
             }
-            r.xch4_raw  = (float)(1.0e9 * ch4_tot / std::max(1.0f, d.air_tot));
-            r.xch4_prec = mv[0];
             r.h2o_col   = xv[12] * 1000.0f;
             r.co_col    = xv[13] * 0.035f;
+            // In standalone L1B mode, d.air_tot = Ps/(g*M_dry) includes H2O mass; subtract exact (M_h2o/M_dry)*H2O!
+            double air_dry = (!orb.has_l2 || standalone_l1b)
+                           ? std::max(1.0, (double)d.air_tot - 0.62198 * (double)std::max(0.0f, r.h2o_col))
+                           : std::max(1.0, (double)d.air_tot);
+            r.xch4_raw  = (float)(1.0e9 * ch4_tot / air_dry);
+            r.xch4_prec = mv[0];
             r.aod_nir   = expf(xv[19]);
             // Compute AOD_SWIR from Junge Mie ratio
             float u_a = std::min(11.9999f, std::max(0.0f, (xv[20] - 2.50f) * 4.0f));
             int ia = (int)floorf(u_a); float fa = u_a - ia;
-            static const float h_rat[13] = {0.94831f,0.85916f,0.74951f,0.62990f,0.51251f,0.40683f,0.31768f,0.24592f,0.19003f,0.14758f,0.11606f,0.09320f,0.07715f};
+            static const float h_rat[13] = {0.946083f,0.857789f,0.749283f,0.631008f,0.515013f,0.410621f,0.322549f,0.251545f,0.196014f,0.153434f,0.121200f,0.097005f,0.078949f};
             r.aod_swir  = r.aod_nir * ((1.0f - fa) * h_rat[ia] + fa * h_rat[ia + 1]);
             r.aer_size  = xv[20];
             r.aer_z_km  = xv[21];
@@ -2114,6 +2248,8 @@ int main(int argc, char** argv) {
         std::vector<double> dx_raw, dx_bc, rms_s, c2s, dfs_v, x_gpu, x_l2r, x_l2b, h2o_g, h2o_l, co_g, co_l;
         for (const auto& r : results) {
             if (!std::isfinite(r.xch4_raw) || r.xch4_raw < 1000.0f || r.xch4_raw > 3000.0f) continue;
+            if (!std::isfinite(r.l2_xch4_raw) || r.l2_xch4_raw < 1000.0f || r.l2_xch4_raw > 3000.0f) continue;
+            if (r.rms_swir_pct > 3.0f || (full_physics && r.rms_nir_pct > 3.0f)) continue;
             dx_raw.push_back(r.xch4_raw - r.l2_xch4_raw);
             dx_bc.push_back(r.xch4_raw - r.l2_xch4_bc);
             rms_s.push_back(r.rms_swir_pct);

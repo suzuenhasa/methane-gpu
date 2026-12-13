@@ -10,6 +10,7 @@
 #include <string>
 #include <vector>
 #include "s5p_swir_hdf5.hpp"
+#include "bias_correction.cuh"
 
 struct Ch4OutHeader {
     uint32_t magic;       // MCH4_MAGIC = 0x3448434D ("MCH4")
@@ -123,7 +124,7 @@ inline bool write_cf18_netcdf4(
     size_t tot = (size_t)ns * ng;
     const float FV = 9.969209968386869e36f;
 
-    std::vector<float> lat(tot, FV), lon(tot, FV), xch4(tot, FV), prec(tot, FV);
+    std::vector<float> lat(tot, FV), lon(tot, FV), xch4(tot, FV), xch4_bc(tot, FV), prec(tot, FV);
     std::vector<float> h2o(tot, FV), co(tot, FV), aodn(tot, FV), aods(tot, FV), asz(tot, FV), az(tot, FV);
     std::vector<float> albs(tot, FV), albn(tot, FV), c2s(tot, FV), c2n(tot, FV), dfs(tot, FV);
 
@@ -131,7 +132,9 @@ inline bool write_cf18_netcdf4(
         if (r.scanline < 0 || r.scanline >= ns || r.gpx < 0 || r.gpx >= ng) continue;
         size_t idx = (size_t)r.scanline * ng + r.gpx;
         lat[idx] = r.lat; lon[idx] = r.lon;
-        xch4[idx] = r.xch4_raw; prec[idx] = r.xch4_prec;
+        xch4[idx] = r.xch4_raw;
+        xch4_bc[idx] = ch4_bc::apply_bias_correction(r.xch4_raw, r.alb_swir);
+        prec[idx] = r.xch4_prec;
         h2o[idx] = r.h2o_col; co[idx] = r.co_col;
         aodn[idx] = r.aod_nir; aods[idx] = r.aod_swir;
         asz[idx] = r.aer_size; az[idx] = r.aer_z_km;
@@ -142,7 +145,8 @@ inline bool write_cf18_netcdf4(
 
     write_f32_2d(grp, "latitude", ns, ng, lat, "degrees_north", "pixel center latitude");
     write_f32_2d(grp, "longitude", ns, ng, lon, "degrees_east", "pixel center longitude");
-    write_f32_2d(grp, "methane_mixing_ratio", ns, ng, xch4, "1e-9", "column-averaged dry-air mole fraction of CH4 (ppb)");
+    write_f32_2d(grp, "methane_mixing_ratio", ns, ng, xch4, "1e-9", "column-averaged dry-air mole fraction of CH4 (ppb, raw physics)");
+    write_f32_2d(grp, "methane_mixing_ratio_bias_corrected", ns, ng, xch4_bc, "1e-9", "small-area albedo bias-corrected column-averaged dry-air mole fraction of CH4 (ppb)");
     write_f32_2d(grp, "methane_mixing_ratio_precision", ns, ng, prec, "1e-9", "1-sigma posterior precision of XCH4 (ppb)");
     write_f32_2d(grp, "water_total_column", ns, ng, h2o, "mol m-2", "retrieved H2O total column");
     write_f32_2d(grp, "carbonmonoxide_total_column", ns, ng, co, "mol m-2", "retrieved CO total column");
