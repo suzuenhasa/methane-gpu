@@ -1,3 +1,10 @@
+> [!WARNING]
+> **Experimental GPU Acceleration Demo — Not a Source of Truth**
+>
+> This repository is a **research prototype and proof-of-concept demonstrating GPU/CUDA speedup potential**. It has **not** been formally validated for clinical, diagnostic, operational, or production scientific use — please **do not** use it as a sole source of truth or for medical, clinical, or mission-critical decisions.
+>
+> I'd love to explore **independent validation, edge-case testing, and comparisons against reference CPU pipelines** — if you're a domain expert or researcher interested in verifying or extending these results, please open an issue or PR!
+
 # methane-gpu
 
 A standalone C++/CUDA full-physics methane (XCH₄) retrieval engine for Sentinel-5P TROPOMI. It jointly inverts co-registered **NIR Band 6 (O₂-A, 758.3–769.7 nm)** and **SWIR Band 7+8 (CH₄/H₂O/CO, 2305–2385 nm)** Level-1B spectra on a single consumer GPU, retrieving a 12-layer Tikhonov-regularized CH₄ profile, H₂O and CO columns, aerosol optical depth, Junge size exponent, aerosol layer altitude, surface albedo polynomials, wavelength shifts, and NIR chlorophyll fluorescence (27-parameter coupled optimal estimation).
