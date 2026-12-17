@@ -9,9 +9,7 @@ data/hitran/
 data/tccon/
 data/*.metbin
 cache/
-out/*.ch4out
-out/*.nc
-out/*.csv
+out/
 
 # Keep rendered figures in assets/
 !assets/

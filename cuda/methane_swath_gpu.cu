@@ -32,6 +32,7 @@
 #include <cuda_runtime.h>
 #include <cublas_v2.h>
 
+#include "df64.cuh"
 #include "s5p_swir_hdf5.hpp"
 #include "rt_core_swir_nir.cuh"
 #include "rt_vector_3stokes.cuh"
@@ -42,7 +43,7 @@
 #define CHECK_CUBLAS(x) do { cublasStatus_t s = (x); if (s != CUBLAS_STATUS_SUCCESS) { \
     fprintf(stderr, "cuBLAS err %s:%d: %d\n", __FILE__, __LINE__, (int)s); exit(1); } } while(0)
 
-static constexpr int NX = 27;
+static constexpr int NX = 31; // 27 physical + 2 SWIR EOFs (27..28) + 2 NIR EOFs (29..30)
 static constexpr float S_SCALE = 1.0e-3f; // Scales Jw, rw to O(1) for FP32 cuBLAS; undone by 1e6 in FP64 LM
 // State vector layout:
 //  0..11 : s_ch4[0..11] (dimensionless scaling of 12-layer ch4_ap_molm2)
@@ -235,7 +236,7 @@ __global__ void k_init_state(
     const float* __restrict__ R_swir, const float* __restrict__ sig_swir,
     const float* __restrict__ R_nir,  const float* __restrict__ sig_nir,
     float* __restrict__ x_cur, float* __restrict__ x_pri,
-    float* __restrict__ x_best, double* __restrict__ cost_best,
+    float* __restrict__ x_best, float* __restrict__ cost_best,
     float* __restrict__ lm_lam, int* __restrict__ conv_flag, int* __restrict__ n_iter_out
 ) {
     int p = blockIdx.x * blockDim.x + threadIdx.x;
@@ -314,8 +315,9 @@ __global__ void k_init_state(
         x[25] = 0.0f;        xp[25] = 0.0f;
         x[26] = 0.0f;        xp[26] = 0.0f;
     }
+    for (int k = 27; k < NX; ++k) { x[k] = 0.0f; xp[k] = 0.0f; }
     for (int k = 0; k < NX; ++k) x_best[p * NX + k] = x[k];
-    cost_best[p] = 1.0e30;
+    cost_best[p] = 1.0e30f;
     lm_lam[p] = 0.50f;
     conv_flag[p] = 0;
     n_iter_out[p] = 0;
@@ -358,18 +360,18 @@ __global__ void k_swir_features(
     u2_out[idx * 2 + 1] = expf(-fminf(50.0f, half_M * tau_bl));
 }
 
-// Fast 16-anchor Farthest-Point Sampling in 2D (u_ab, u_bl) — 1 block (256 threads) per pixel!
+// Fast N_A-anchor Farthest-Point Sampling in 2D (u_ab, u_bl) — 1 block (256 threads) per pixel!
+template <int N_A>
 __global__ void k_select_fps16(
     int B, int N_hr,
     const float* __restrict__ u2, // [B, N_hr, 2]
-    int* __restrict__ anc_wl,     // [B, 16]
-    float* __restrict__ anc_pts   // [B, 16, 2]
+    int* __restrict__ anc_wl,     // [B, N_A]
+    float* __restrict__ anc_pts   // [B, N_A, 2]
 ) {
     int p = blockIdx.x;
     if (p >= B) return;
     int tid = threadIdx.x;
     const float* f = u2 + (size_t)p * N_hr * 2;
-    // Subsample stride = max(1, N_hr / 2048) so min_d2 fits in 8 KB shared memory!
     int stride = (N_hr > 2048) ? ((N_hr + 2047) / 2048) : 1;
     int ns = (N_hr + stride - 1) / stride;
 
@@ -379,7 +381,6 @@ __global__ void k_select_fps16(
     __shared__ float cur_u[2];
     __shared__ int   chosen;
 
-    // Anchor 0: highest transmission continuum (max u0 + u1)
     float bv = -1.0f; int bi = 0;
     for (int i = tid; i < ns; i += blockDim.x) {
         int w = i * stride;
@@ -394,14 +395,14 @@ __global__ void k_select_fps16(
     }
     if (tid == 0) {
         chosen = s_idx[0];
-        anc_wl[p * rt_core::N_ANC + 0] = chosen;
+        anc_wl[p * N_A + 0] = chosen;
         cur_u[0] = f[chosen * 2 + 0]; cur_u[1] = f[chosen * 2 + 1];
-        anc_pts[(p * rt_core::N_ANC + 0) * 2 + 0] = cur_u[0];
-        anc_pts[(p * rt_core::N_ANC + 0) * 2 + 1] = cur_u[1];
+        anc_pts[(p * N_A + 0) * 2 + 0] = cur_u[0];
+        anc_pts[(p * N_A + 0) * 2 + 1] = cur_u[1];
     }
     __syncthreads();
 
-    for (int k = 1; k < rt_core::N_ANC; ++k) {
+    for (int k = 1; k < N_A; ++k) {
         float c0 = cur_u[0], c1 = cur_u[1];
         float mv = -1.0f; int mi = 0;
         for (int i = tid; i < ns; i += blockDim.x) {
@@ -419,10 +420,10 @@ __global__ void k_select_fps16(
         }
         if (tid == 0) {
             chosen = s_idx[0];
-            anc_wl[p * rt_core::N_ANC + k] = chosen;
+            anc_wl[p * N_A + k] = chosen;
             cur_u[0] = f[chosen * 2 + 0]; cur_u[1] = f[chosen * 2 + 1];
-            anc_pts[(p * rt_core::N_ANC + k) * 2 + 0] = cur_u[0];
-            anc_pts[(p * rt_core::N_ANC + k) * 2 + 1] = cur_u[1];
+            anc_pts[(p * N_A + k) * 2 + 0] = cur_u[0];
+            anc_pts[(p * N_A + k) * 2 + 1] = cur_u[1];
         }
         __syncthreads();
     }
@@ -547,79 +548,86 @@ __global__ void k_swir_ad_anchors_4x_vec3(
     }
 }
 
-// Cooperative 16-thread FP64 16x16 RBF solver across all (pixel, mode) blocks!
-// Grid: (B, n_modes), Block: 16 threads (1 half-warp per system -> saturates all 36 SMs!)
+// Cooperative N_A-thread df64 (ZERO FP64 SASS!) N_AxN_A RBF solver across all (pixel, mode) blocks!
+template <int N_A>
 __global__ void k_solve_rbf16_batch_4x(
     int B, bool final_pass, const int* __restrict__ conv_flag,
-    const float* __restrict__ anc_pts,       // [B, 16, 2]
-    const float* __restrict__ anc_vals_all,  // [n_modes, B, 16, 4]
-    float* __restrict__ rbf_w_all            // [n_modes, B, 16, 4]
+    const float* __restrict__ anc_pts,       // [B, N_A, 2]
+    const float* __restrict__ anc_vals_all,  // [n_modes, B, N_A, 4]
+    float* __restrict__ rbf_w_all            // [n_modes, B, N_A, 4]
 ) {
     int p = blockIdx.x;
     int pm = blockIdx.y;
     if (p >= B) return;
     if (!final_pass && conv_flag[p]) return;
 
-    const int tid = threadIdx.x; // 0..15 (owns row tid)
-    constexpr int N = rt_core::N_ANC;
-    constexpr double c2 = 0.04;
+    const int tid = threadIdx.x; // 0..N_A-1 (owns row tid)
+    constexpr int N = N_A;
+    constexpr unsigned mask = (1u << N) - 1u;
+    const df64 c2(0.04f);
 
-    __shared__ double A[N][N];
-    __shared__ double Bm[N][4];
+    __shared__ df64 A[N][N];
+    __shared__ df64 Bm[N][4];
     __shared__ int sh_piv;
 
     const float* pts  = anc_pts + (size_t)p * N * 2;
     const float* vals = anc_vals_all + ((size_t)pm * B + p) * N * 4;
     float* w_out      = rbf_w_all    + ((size_t)pm * B + p) * N * 4;
 
-    double pi0 = (double)pts[tid * 2 + 0];
-    double pi1 = (double)pts[tid * 2 + 1];
-    #pragma unroll
+    df64 pi0(pts[tid * 2 + 0]);
+    df64 pi1(pts[tid * 2 + 1]);
+    #pragma unroll 1
     for (int j = 0; j < N; ++j) {
-        double d0 = pi0 - (double)pts[j * 2 + 0];
-        double d1 = pi1 - (double)pts[j * 2 + 1];
-        A[tid][j] = sqrt(d0 * d0 + d1 * d1 + c2);
+        df64 d0 = df64_sub(pi0, df64(pts[j * 2 + 0]));
+        df64 d1 = df64_sub(pi1, df64(pts[j * 2 + 1]));
+        A[tid][j] = df64_sqrt(df64_add(df64_add(df64_mul(d0, d0), df64_mul(d1, d1)), c2));
     }
-    A[tid][tid] += 1e-8;
-    #pragma unroll
-    for (int c = 0; c < 4; ++c) Bm[tid][c] = (double)vals[tid * 4 + c];
-    __syncwarp(0xffffu);
+    A[tid][tid] = df64_add(A[tid][tid], df64(1e-8f));
+    #pragma unroll 1
+    for (int c = 0; c < 4; ++c) Bm[tid][c] = df64(vals[tid * 4 + c]);
+    __syncwarp(mask);
 
+    #pragma unroll 1
     for (int k = 0; k < N; ++k) {
         if (tid == 0) {
             int piv = k;
-            double mx = fabs(A[k][k]);
+            float mx = fabsf(A[k][k].hi);
+            #pragma unroll 1
             for (int i = k + 1; i < N; ++i) {
-                double v = fabs(A[i][k]);
+                float v = fabsf(A[i][k].hi);
                 if (v > mx) { mx = v; piv = i; }
             }
             sh_piv = piv;
         }
-        __syncwarp(0xffffu);
+        __syncwarp(mask);
         int piv = sh_piv;
         if (piv != k) {
-            double t = A[k][tid]; A[k][tid] = A[piv][tid]; A[piv][tid] = t;
-            if (tid < 4) { double tb = Bm[k][tid]; Bm[k][tid] = Bm[piv][tid]; Bm[piv][tid] = tb; }
+            df64 t = A[k][tid]; A[k][tid] = A[piv][tid]; A[piv][tid] = t;
+            if (tid < 4) { df64 tb = Bm[k][tid]; Bm[k][tid] = Bm[piv][tid]; Bm[piv][tid] = tb; }
         }
-        __syncwarp(0xffffu);
+        __syncwarp(mask);
         if (tid > k) {
-            double pv = A[k][k];
-            double f = A[tid][k] / (fabs(pv) > 1e-14 ? pv : 1e-14);
-            for (int j = k + 1; j < N; ++j) A[tid][j] -= f * A[k][j];
-            for (int c = 0; c < 4; ++c) Bm[tid][c] -= f * Bm[k][c];
+            df64 pv = A[k][k];
+            df64 f = df64_div(A[tid][k], (fabsf(pv.hi) > 1e-14f) ? pv : df64(1e-14f));
+            #pragma unroll 1
+            for (int j = k + 1; j < N; ++j) A[tid][j] = df64_sub(A[tid][j], df64_mul(f, A[k][j]));
+            #pragma unroll 1
+            for (int c = 0; c < 4; ++c) Bm[tid][c] = df64_sub(Bm[tid][c], df64_mul(f, Bm[k][c]));
         }
-        __syncwarp(0xffffu);
+        __syncwarp(mask);
     }
     // 4-way parallel back-substitution (1 thread per RHS column c = 0..3)
     if (tid < 4) {
         int c = tid;
-        double sol[N];
+        df64 sol[N];
+        #pragma unroll 1
         for (int i = N - 1; i >= 0; --i) {
-            double s = Bm[i][c];
-            for (int j = i + 1; j < N; ++j) s -= A[i][j] * sol[j];
-            double dv = A[i][i];
-            sol[i] = s / (fabs(dv) > 1e-14 ? dv : 1e-14);
-            w_out[i * 4 + c] = (float)sol[i];
+            df64 s = Bm[i][c];
+            #pragma unroll 1
+            for (int j = i + 1; j < N; ++j) s = df64_sub(s, df64_mul(A[i][j], sol[j]));
+            df64 dv = A[i][i];
+            sol[i] = df64_div(s, (fabsf(dv.hi) > 1e-14f) ? dv : df64(1e-14f));
+            w_out[i * 4 + c] = df64_to_f32(sol[i]);
         }
     }
 }
@@ -831,6 +839,7 @@ __global__ void k_swir_convolve_fj_fused(
     const float* __restrict__ dR_dch4, const float* __restrict__ dR_dh2o, const float* __restrict__ dR_dco,
     const float* __restrict__ R_p0, const float* __restrict__ R_p1, const float* __restrict__ R_p2,
     const float* __restrict__ R_swir, const float* __restrict__ sig_swir,
+    const float* __restrict__ eof_swir, // [215, 2, N_swir] or nullptr
     float* __restrict__ F_swir_out,  // [B, N_swir]
     float* __restrict__ Jw_out,      // [B, N_tot, NX] (column-major [NX, N_tot] per pixel!)
     float* __restrict__ rw_out       // [B, N_tot]
@@ -950,7 +959,15 @@ __global__ void k_swir_convolve_fj_fused(
 
     if (lane == 0) {
         float inv_den = (den > 1e-30f) ? (1.0f / den) : 0.0f;
-        float Fv = num_R * inv_den;
+        float Fv_rt = num_R * inv_den;
+        float e0 = 0.0f, e1 = 0.0f;
+        float Fv = Fv_rt;
+        float a_s0 = fmaxf(0.02f, x[14]);
+        if (eof_swir) {
+            e0 = eof_swir[((size_t)gx * K_EOF_CH4 + 0) * N_swir + c];
+            e1 = eof_swir[((size_t)gx * K_EOF_CH4 + 1) * N_swir + c];
+            Fv += a_s0 * (x[27] * e0 + x[28] * e1);
+        }
         F_swir_out[pc] = Fv;
 
         float yv = R_swir[pc];
@@ -967,18 +984,171 @@ __global__ void k_swir_convolve_fj_fused(
         Jw[14] = j_a0  * w_d;
         Jw[15] = j_a1  * w_d;
         Jw[16] = j_a2  * w_d;
-        float dF_dl = (num_Rd - Fv * den_d) * w_d;
+        float dF_dl = (num_Rd - Fv_rt * den_d) * w_d;
         Jw[17] = (band == 7) ? dF_dl : 0.0f;
         Jw[18] = (band == 8) ? dF_dl : 0.0f;
         if (full_physics) {
-            Jw[19] = ((s0 * inv_den - Fv) / dp_aod) * w_s;
-            Jw[20] = ((s1 * inv_den - Fv) / dp_alp) * w_s;
-            Jw[21] = ((s2 * inv_den - Fv) / dp_za)  * w_s;
+            Jw[19] = ((s0 * inv_den - Fv_rt) / dp_aod) * w_s;
+            Jw[20] = ((s1 * inv_den - Fv_rt) / dp_alp) * w_s;
+            Jw[21] = ((s2 * inv_den - Fv_rt) / dp_za)  * w_s;
         } else {
             Jw[19] = 0.0f; Jw[20] = 0.0f; Jw[21] = 0.0f;
         }
         #pragma unroll
-        for (int k = 22; k < NX; ++k) Jw[k] = 0.0f;
+        for (int k = 22; k < 27; ++k) Jw[k] = 0.0f;
+        Jw[27] = eof_swir ? (a_s0 * e0 * w_s) : 0.0f;
+        Jw[28] = eof_swir ? (a_s0 * e1 * w_s) : 0.0f;
+        Jw[29] = 0.0f; Jw[30] = 0.0f;
+    }
+}
+
+// ----------------------------------------------------------------------------
+// 5B. Ultra-Fast Pre-Composed Sparse OSS SWIR Convolution + Jacobian Builder!
+//     Uses pre-baked normalized weights W_eff(dl) = W0 + dl*(W1 + dl*W2) over
+//     only ~48 contiguous OSS nodes (vs 223 HR points + dynamic u16 ISRF)!
+// ----------------------------------------------------------------------------
+__global__ void k_swir_convolve_fj_oss(
+    int B, int N_swir, int N_tot, int N_oss, bool full_physics, bool final_pass,
+    float dp_aod, float dp_alp, float dp_za, float swir_err_floor,
+    const int* __restrict__ conv_flag,
+    const DevSwirOssCh* __restrict__ oss_ch,
+    const float* __restrict__ oss_W0, const float* __restrict__ oss_W1, const float* __restrict__ oss_W2,
+    const DevPixel* __restrict__ px,
+    const DevSwirRow* __restrict__ row_tbl,
+    const float* __restrict__ x_cur,
+    const float* __restrict__ wl_oss,
+    const float* __restrict__ R_hr, const float* __restrict__ dR_dA,
+    const float* __restrict__ dR_dch4, const float* __restrict__ dR_dh2o, const float* __restrict__ dR_dco,
+    const float* __restrict__ R_p0, const float* __restrict__ R_p1, const float* __restrict__ R_p2,
+    const float* __restrict__ R_swir, const float* __restrict__ sig_swir,
+    const float* __restrict__ eof_swir,
+    float* __restrict__ F_swir_out,
+    float* __restrict__ Jw_out,
+    float* __restrict__ rw_out
+) {
+    int c = blockIdx.x;
+    int p = blockIdx.y;
+    if (c >= N_swir || p >= B) return;
+    if (!final_pass && conv_flag[p]) return;
+
+    int lane = threadIdx.x;
+    size_t pc = (size_t)p * N_swir + c;
+    size_t pc_tot = (size_t)p * N_tot + c;
+    float sg = sig_swir[pc];
+    const DevPixel& P = px[p];
+    int gx = P.gpx;
+    const DevSwirRow& rg = row_tbl[gx];
+    const DevSwirOssCh ch = oss_ch[(size_t)gx * N_swir + c];
+    if (sg <= 0.0f || c >= rg.n_ch || ch.o_cnt == 0) {
+        if (lane == 0) { F_swir_out[pc] = 0.0f; rw_out[pc_tot] = 0.0f; }
+        if (lane < NX) Jw_out[pc_tot * NX + lane] = 0.0f;
+        return;
+    }
+
+    int band = rg.ch_band[c];
+    const float* x = x_cur + p * NX;
+    float dl = (band == 7) ? x[17] : x[18];
+
+    const float* Rp  = R_hr    + (size_t)p * N_oss;
+    const float* dAp = dR_dA   + (size_t)p * N_oss;
+    const float* dHp = dR_dh2o + (size_t)p * N_oss;
+    const float* dOp = dR_dco  + (size_t)p * N_oss;
+    const float* P0  = full_physics ? (R_p0 + (size_t)p * N_oss) : nullptr;
+    const float* P1  = full_physics ? (R_p1 + (size_t)p * N_oss) : nullptr;
+    const float* P2  = full_physics ? (R_p2 + (size_t)p * N_oss) : nullptr;
+
+    const float* w0p = oss_W0 + ch.offset;
+    const float* w1p = oss_W1 + ch.offset;
+    const float* w2p = oss_W2 + ch.offset;
+    int o_lo = (int)ch.o_lo;
+    int o_cnt = (int)ch.o_cnt;
+
+    float acc_R = 0.0f, acc_Rd = 0.0f;
+    float acc_ch4[N_SWIR_LAY] = {0};
+    float acc_h2o = 0.0f, acc_co = 0.0f;
+    float acc_a0 = 0.0f, acc_a1 = 0.0f, acc_a2 = 0.0f;
+    float acc_p0 = 0.0f, acc_p1 = 0.0f, acc_p2 = 0.0f;
+
+    for (int k = lane; k < o_cnt; k += 32) {
+        int o = o_lo + k;
+        float w0 = w0p[k], w1 = w1p[k], w2 = w2p[k];
+        float wt   = fmaf(dl, fmaf(dl, w2, w1), w0);
+        float wt_d = fmaf(2.0f * dl, w2, w1);
+        float rv   = Rp[o];
+
+        acc_R  = fmaf(wt, rv, acc_R);
+        acc_Rd = fmaf(wt_d, rv, acc_Rd);
+
+        float da = wt * dAp[o];
+        float us = (wl_oss[o] - 2345.0f) * 0.025f;
+        acc_a0 += da;
+        acc_a1 = fmaf(da, us, acc_a1);
+        acc_a2 = fmaf(da, us * us, acc_a2);
+        acc_h2o = fmaf(wt, dHp[o], acc_h2o);
+        acc_co  = fmaf(wt, dOp[o], acc_co);
+
+        #pragma unroll
+        for (int l = 0; l < N_SWIR_LAY; ++l) {
+            acc_ch4[l] = fmaf(wt, dR_dch4[((size_t)p * N_SWIR_LAY + l) * N_oss + o], acc_ch4[l]);
+        }
+        if (full_physics) {
+            acc_p0 = fmaf(wt, P0[o], acc_p0);
+            acc_p1 = fmaf(wt, P1[o], acc_p1);
+            acc_p2 = fmaf(wt, P2[o], acc_p2);
+        }
+    }
+
+    float Fv   = warp_sum(acc_R);
+    float dFdl = warp_sum(acc_Rd);
+    float j_ch4[N_SWIR_LAY];
+    #pragma unroll
+    for (int l = 0; l < N_SWIR_LAY; ++l) j_ch4[l] = warp_sum(acc_ch4[l]);
+    float j_h2o = warp_sum(acc_h2o);
+    float j_co  = warp_sum(acc_co);
+    float j_a0  = warp_sum(acc_a0);
+    float j_a1  = warp_sum(acc_a1);
+    float j_a2  = warp_sum(acc_a2);
+    float s0 = full_physics ? warp_sum(acc_p0) : 0.0f;
+    float s1 = full_physics ? warp_sum(acc_p1) : 0.0f;
+    float s2 = full_physics ? warp_sum(acc_p2) : 0.0f;
+
+    if (lane == 0) {
+        float Fv_rt = Fv;
+        float e0 = 0.0f, e1 = 0.0f;
+        float a_s0 = fmaxf(0.02f, x[14]);
+        if (eof_swir) {
+            e0 = eof_swir[((size_t)gx * K_EOF_CH4 + 0) * N_swir + c];
+            e1 = eof_swir[((size_t)gx * K_EOF_CH4 + 1) * N_swir + c];
+            Fv += a_s0 * (x[27] * e0 + x[28] * e1);
+        }
+        F_swir_out[pc] = Fv;
+        float yv = R_swir[pc];
+        float s_eff = sqrtf(sg * sg + (swir_err_floor * yv) * (swir_err_floor * yv));
+        float w_s = S_SCALE / fmaxf(1e-12f, s_eff);
+        rw_out[pc_tot] = (yv - Fv) * w_s;
+
+        float* Jw = Jw_out + pc_tot * NX;
+        #pragma unroll
+        for (int l = 0; l < N_SWIR_LAY; ++l) Jw[l] = j_ch4[l] * w_s;
+        Jw[12] = j_h2o * w_s;
+        Jw[13] = j_co  * w_s;
+        Jw[14] = j_a0  * w_s;
+        Jw[15] = j_a1  * w_s;
+        Jw[16] = j_a2  * w_s;
+        Jw[17] = (band == 7) ? (dFdl * w_s) : 0.0f;
+        Jw[18] = (band == 8) ? (dFdl * w_s) : 0.0f;
+        if (full_physics) {
+            Jw[19] = ((s0 - Fv_rt) / dp_aod) * w_s;
+            Jw[20] = ((s1 - Fv_rt) / dp_alp) * w_s;
+            Jw[21] = ((s2 - Fv_rt) / dp_za)  * w_s;
+        } else {
+            Jw[19] = 0.0f; Jw[20] = 0.0f; Jw[21] = 0.0f;
+        }
+        #pragma unroll
+        for (int k = 22; k < 27; ++k) Jw[k] = 0.0f;
+        Jw[27] = eof_swir ? (a_s0 * e0 * w_s) : 0.0f;
+        Jw[28] = eof_swir ? (a_s0 * e1 * w_s) : 0.0f;
+        Jw[29] = 0.0f; Jw[30] = 0.0f;
     }
 }
 
@@ -1030,16 +1200,16 @@ __global__ void k_nir_ad_anchors_4x(
     const int* __restrict__ anc_wl,
     const float* __restrict__ ray_sig, const float* __restrict__ ray_b2,
     const float* __restrict__ tau_o2,
-    float* __restrict__ anc_vals_all // [4, B, 16, 4]
+    float* __restrict__ anc_vals_all // [4, B, N_ANC_NIR, 4]
 ) {
     int a = blockIdx.x, p = blockIdx.y, pm = blockIdx.z;
-    if (a >= rt_core::N_ANC || p >= B) return;
+    if (a >= rt_core::N_ANC_NIR || p >= B) return;
     if (!final_pass && conv_flag[p]) return;
 
     const DevPixel& P = px[p];
     const DevIterAer& IA = iter_aer[p];
     const float* x = x_cur + p * NX;
-    int w = anc_wl[p * rt_core::N_ANC + a];
+    int w = anc_wl[p * rt_core::N_ANC_NIR + a];
 
     float alpha  = fminf(5.48f, fmaxf(2.52f, x[20] + ((pm == 2) ? dp_alp : 0.0f)));
     rt_core::MieOptics mie = rt_core::eval_junge_mie(alpha);
@@ -1061,12 +1231,12 @@ __global__ void k_nir_ad_anchors_4x(
     rt_core::solve_12lay_ad_anchor(tg, tr, ta, mie.ssa_nir, mie.chi_nir, ray_b2[w],
                                    P.mu0, P.muv, P.raa_rad, res, IA.nir_modes);
     if (threadIdx.x == 0) {
-        float* dst = anc_vals_all + (((size_t)pm * B + p) * rt_core::N_ANC + a) * 4;
+        float* dst = anc_vals_all + (((size_t)pm * B + p) * rt_core::N_ANC_NIR + a) * 4;
         dst[0] = res.R_ms; dst[1] = res.T_d_diff; dst[2] = res.T_u_diff; dst[3] = res.s_bar;
     }
 }
 
-// 3-Stokes Vector [I, Q, U] Adding-Doubling anchors for NIR Band-6 O2-A (grid: (N_ANC, B, 4), block: 128)
+// 3-Stokes Vector [I, Q, U] Adding-Doubling anchors for NIR Band-6 O2-A (grid: (N_ANC_NIR, B, 4), block: 128)
 __global__ void k_nir_ad_anchors_4x_vec3(
     int B, int N_hr_nir, bool final_pass, float dp_aod, float dp_alp, float dp_za,
     const int* __restrict__ conv_flag,
@@ -1079,13 +1249,13 @@ __global__ void k_nir_ad_anchors_4x_vec3(
     float* __restrict__ anc_vals_all
 ) {
     int a = blockIdx.x, p = blockIdx.y, pm = blockIdx.z;
-    if (a >= rt_core::N_ANC || p >= B) return;
+    if (a >= rt_core::N_ANC_NIR || p >= B) return;
     if (!final_pass && conv_flag[p]) return;
 
     const DevPixel& P = px[p];
     const DevIterAer& IA = iter_aer[p];
     const float* x = x_cur + p * NX;
-    int w = anc_wl[p * rt_core::N_ANC + a];
+    int w = anc_wl[p * rt_core::N_ANC_NIR + a];
 
     float alpha = fminf(5.48f, fmaxf(2.52f, x[20] + ((pm == 2) ? dp_alp : 0.0f)));
     rt_vec3::MieOpticsVec3 mie = rt_vec3::eval_junge_mie_vec3(alpha);
@@ -1108,7 +1278,7 @@ __global__ void k_nir_ad_anchors_4x_vec3(
                                         mie.a2_nir, mie.a3_nir, mie.b1_nir, ray_b2[w],
                                         P.mu0, P.muv, P.raa_rad, res, IA.nir_modes);
     if (threadIdx.x == 0) {
-        float* dst = anc_vals_all + (((size_t)pm * B + p) * rt_core::N_ANC + a) * 4;
+        float* dst = anc_vals_all + (((size_t)pm * B + p) * rt_core::N_ANC_NIR + a) * 4;
         dst[0] = res.R_ms; dst[1] = res.T_d_diff; dst[2] = res.T_u_diff; dst[3] = res.s_bar;
     }
 }
@@ -1167,12 +1337,12 @@ __global__ void k_nir_hr_eval_fused(
 
     float u0 = expf(-fminf(50.0f, half_M * tau_ab_gas));
     float u1 = expf(-fminf(50.0f, half_M * tau_bl_gas));
-    const float* pts = anc_pts + (size_t)p * rt_core::N_ANC * 2;
-    const float* w_nom = rbf_w_all + (size_t)p * rt_core::N_ANC * 4;
-    float phi_arr[rt_core::N_ANC];
+    const float* pts = anc_pts + (size_t)p * rt_core::N_ANC_NIR * 2;
+    const float* w_nom = rbf_w_all + (size_t)p * rt_core::N_ANC_NIR * 4;
+    float phi_arr[rt_core::N_ANC_NIR];
     float R_ms = 0.0f, T_d = 0.0f, T_u = 0.0f, sb = 0.0f;
     #pragma unroll
-    for (int a = 0; a < rt_core::N_ANC; ++a) {
+    for (int a = 0; a < rt_core::N_ANC_NIR; ++a) {
         float d0 = u0 - pts[a * 2 + 0], d1 = u1 - pts[a * 2 + 1];
         float phi = sqrtf(d0 * d0 + d1 * d1 + 0.04f);
         phi_arr[a] = phi;
@@ -1212,9 +1382,9 @@ __global__ void k_nir_hr_eval_fused(
             r_ss_p += pref * t_sca_ph * expf(-fminf(80.0f, M * tt_tot)) * M * g_val;
             tt_tot += tt;
         }
-        const float* wp = rbf_w_all + ((size_t)pm * B + p) * rt_core::N_ANC * 4;
+        const float* wp = rbf_w_all + ((size_t)pm * B + p) * rt_core::N_ANC_NIR * 4;
         float rms_p = 0.0f, td_p = 0.0f, tu_p = 0.0f, sb_p = 0.0f;
-        for (int a = 0; a < rt_core::N_ANC; ++a) {
+        for (int a = 0; a < rt_core::N_ANC_NIR; ++a) {
             float ph_a = phi_arr[a];
             rms_p = fmaf(wp[a * 4 + 0], ph_a, rms_p);
             td_p  = fmaf(wp[a * 4 + 1], ph_a, td_p);
@@ -1242,6 +1412,7 @@ __global__ void k_nir_convolve_fj(
     const float* __restrict__ R_p0, const float* __restrict__ R_p1, const float* __restrict__ R_p2,
     float d0, float d1, float d2,
     const float* __restrict__ R_nir, const float* __restrict__ sig_nir,
+    const float* __restrict__ eof_nir, // [448, 2, N_nir] or nullptr
     float* __restrict__ F_nir_out,
     float* __restrict__ Jw_out, // [B, N_tot, NX]
     float* __restrict__ rw_out  // [B, N_tot]
@@ -1316,7 +1487,15 @@ __global__ void k_nir_convolve_fj(
 
     if (lane == 0) {
         float inv_d = (den > 1e-30f) ? (1.0f / den) : 0.0f;
-        float Fv = sR * inv_d;
+        float Fv_rt = sR * inv_d;
+        float e0 = 0.0f, e1 = 0.0f;
+        float Fv = Fv_rt;
+        float a_n0 = fmaxf(0.02f, x[22]);
+        if (eof_nir) {
+            e0 = eof_nir[((size_t)gx * K_EOF_CH4 + 0) * N_nir + m];
+            e1 = eof_nir[((size_t)gx * K_EOF_CH4 + 1) * N_nir + m];
+            Fv += a_n0 * (x[29] * e0 + x[30] * e1);
+        }
         F_nir_out[pm] = Fv;
 
         float w_s = S_SCALE / fmaxf(1e-12f, sg);
@@ -1326,31 +1505,34 @@ __global__ void k_nir_convolve_fj(
         float* Jw = Jw_out + pc_tot * NX;
         #pragma unroll
         for (int k = 0; k < 19; ++k) Jw[k] = 0.0f;
-        Jw[19] = ((s0 * inv_d - Fv) / d0) * w_s;
-        Jw[20] = ((s1 * inv_d - Fv) / d1) * w_s;
-        Jw[21] = ((s2 * inv_d - Fv) / d2) * w_s;
+        Jw[19] = ((s0 * inv_d - Fv_rt) / d0) * w_s;
+        Jw[20] = ((s1 * inv_d - Fv_rt) / d1) * w_s;
+        Jw[21] = ((s2 * inv_d - Fv_rt) / d2) * w_s;
         Jw[22] = sa0 * w_d;
         Jw[23] = sa1 * w_d;
-        Jw[24] = (sRd - Fv * den_d) * w_d;
+        Jw[24] = (sRd - Fv_rt * den_d) * w_d;
         Jw[25] = sfs * w_d;
         Jw[26] = sa2 * w_d;
+        Jw[27] = 0.0f; Jw[28] = 0.0f;
+        Jw[29] = eof_nir ? (a_n0 * e0 * w_s) : 0.0f;
+        Jw[30] = eof_nir ? (a_n0 * e1 * w_s) : 0.0f;
     }
 }
 
 // ----------------------------------------------------------------------------
-// 7. Coupled 27x27 Tikhonov-Rodgers LM Normal Equations + FP64 Cholesky Step
+// 7. Coupled 27x27 Tikhonov-Rodgers LM Normal Equations + df64 Cholesky Step
+//    (ZERO FP64 SASS instructions — Dekker-Knuth double-float 48-bit precision!)
 //    Reads H_fp32 = Jw*Jw^T & g_fp32 = Jw*rw precomputed by cublasSgemmStridedBatched!
-//    1 block (128 threads) per pixel: parallel chi2/RMS reduction + FP64 Cholesky!
 // ----------------------------------------------------------------------------
 __global__ void k_lm_step_and_metrics(
-    int B, int N_swir, int N_nir, bool full_physics, bool fix_l2_aer, bool final_pass, int iter_idx,
+    int B, int N_swir, int N_nir, bool full_physics, bool fix_l2_aer, bool has_eof, bool final_pass, int iter_idx,
     float tikhonov_gamma, float swir_err_floor,
     const DevPixel* __restrict__ px,
     const float* __restrict__ R_swir, const float* __restrict__ sig_swir, const float* __restrict__ F_swir,
     const float* __restrict__ R_nir,  const float* __restrict__ sig_nir,  const float* __restrict__ F_nir,
     const float* __restrict__ H_fp32, const float* __restrict__ g_fp32,
     float* __restrict__ x_cur, const float* __restrict__ x_pri,
-    float* __restrict__ x_best, double* __restrict__ cost_best,
+    float* __restrict__ x_best, float* __restrict__ cost_best,
     float* __restrict__ lm_lam, int* __restrict__ conv_flag, int* __restrict__ n_iter_out,
     float* __restrict__ out_metrics // [B, 28]: xch4_prec, chi2_s, chi2_n, rms_s, rms_n, dfs_ch4, dfs_aer, col_ak[12]
 ) {
@@ -1366,141 +1548,168 @@ __global__ void k_lm_step_and_metrics(
     const float* sN = full_physics ? (sig_nir + (size_t)p * N_nir) : nullptr;
     const float* fN = full_physics ? (F_nir + (size_t)p * N_nir) : nullptr;
 
-    // Parallel 128-thread block reduction for SWIR & NIR chi2, cost, RMS, max(y)
-    double lc2s = 0.0, lc2se = 0.0, lr2s = 0.0, lrs_max = 1e-4; int lns = 0;
+    // Parallel 128-thread block reduction for SWIR & NIR chi2, cost, RMS, max(y) in df64!
+    df64 lc2s(0.0f), lc2se(0.0f), lr2s(0.0f);
+    float lrs_max = 1e-4f; int lns = 0;
+    #pragma unroll 1
     for (int c = tid; c < N_swir; c += blockDim.x) {
         float sg = sS[c];
         if (sg <= 0.0f) continue;
-        double dr = (double)yS[c] - (double)fS[c];
-        double s2 = (double)sg * (double)sg;
-        double se2 = s2 + (double)(swir_err_floor * yS[c]) * (double)(swir_err_floor * yS[c]);
-        lc2s  += (dr * dr) / s2;
-        lc2se += (dr * dr) / se2;
-        lr2s  += dr * dr;
+        float dr = yS[c] - fS[c];
+        float dr2 = dr * dr;
+        float s2 = sg * sg;
+        float fl = swir_err_floor * yS[c];
+        float se2 = s2 + fl * fl;
+        lc2s  = df64_add(lc2s,  df64(dr2 / s2));
+        lc2se = df64_add(lc2se, df64(dr2 / se2));
+        lr2s  = df64_add(lr2s,  df64(dr2));
         if (yS[c] > lrs_max) lrs_max = yS[c];
         lns++;
     }
-    double lc2n = 0.0, lr2n = 0.0, lrn_max = 1e-4; int lnn = 0;
+    df64 lc2n(0.0f), lr2n(0.0f);
+    float lrn_max = 1e-4f; int lnn = 0;
     if (full_physics) {
+        #pragma unroll 1
         for (int m = tid; m < N_nir; m += blockDim.x) {
             float sg = sN[m];
             if (sg <= 0.0f) continue;
-            double dr = (double)yN[m] - (double)fN[m];
-            lc2n += (dr * dr) / ((double)sg * (double)sg);
-            lr2n += dr * dr;
+            float dr = yN[m] - fN[m];
+            float dr2 = dr * dr;
+            lc2n = df64_add(lc2n, df64(dr2 / (sg * sg)));
+            lr2n = df64_add(lr2n, df64(dr2));
             if (yN[m] > lrn_max) lrn_max = yN[m];
             lnn++;
         }
     }
 
-    __shared__ double sh_c2s[128], sh_c2se[128], sh_r2s[128], sh_rmx_s[128];
-    __shared__ double sh_c2n[128], sh_r2n[128], sh_rmx_n[128];
-    __shared__ int    sh_ns[128], sh_nn[128];
+    __shared__ df64  sh_c2s[128], sh_c2se[128], sh_r2s[128], sh_c2n[128], sh_r2n[128];
+    __shared__ float sh_rmx_s[128], sh_rmx_n[128];
+    __shared__ int   sh_ns[128], sh_nn[128];
     sh_c2s[tid] = lc2s; sh_c2se[tid] = lc2se; sh_r2s[tid] = lr2s; sh_rmx_s[tid] = lrs_max; sh_ns[tid] = lns;
     sh_c2n[tid] = lc2n; sh_r2n[tid]  = lr2n;  sh_rmx_n[tid] = lrn_max; sh_nn[tid] = lnn;
     __syncthreads();
     for (int s = 64; s > 0; s >>= 1) {
         if (tid < s) {
-            sh_c2s[tid]   += sh_c2s[tid + s];
-            sh_c2se[tid]  += sh_c2se[tid + s];
-            sh_r2s[tid]   += sh_r2s[tid + s];
-            sh_rmx_s[tid]  = fmax(sh_rmx_s[tid], sh_rmx_s[tid + s]);
-            sh_ns[tid]    += sh_ns[tid + s];
-            sh_c2n[tid]   += sh_c2n[tid + s];
-            sh_r2n[tid]   += sh_r2n[tid + s];
-            sh_rmx_n[tid]  = fmax(sh_rmx_n[tid], sh_rmx_n[tid + s]);
-            sh_nn[tid]    += sh_nn[tid + s];
+            sh_c2s[tid]   = df64_add(sh_c2s[tid],  sh_c2s[tid + s]);
+            sh_c2se[tid]  = df64_add(sh_c2se[tid], sh_c2se[tid + s]);
+            sh_r2s[tid]   = df64_add(sh_r2s[tid],  sh_r2s[tid + s]);
+            sh_rmx_s[tid] = fmaxf(sh_rmx_s[tid], sh_rmx_s[tid + s]);
+            sh_ns[tid]   += sh_ns[tid + s];
+            sh_c2n[tid]   = df64_add(sh_c2n[tid],  sh_c2n[tid + s]);
+            sh_r2n[tid]   = df64_add(sh_r2n[tid],  sh_r2n[tid + s]);
+            sh_rmx_n[tid] = fmaxf(sh_rmx_n[tid], sh_rmx_n[tid + s]);
+            sh_nn[tid]   += sh_nn[tid + s];
         }
         __syncthreads();
     }
 
-    __shared__ double H_sh[NX][NX];
-    __shared__ double A_sh[NX][NX];
-    __shared__ double S_sh[NX][NX];
-    __shared__ double rhs_sh[NX];
-    __shared__ bool   sh_skip;
-    __shared__ bool   sh_chol_ok;
+    __shared__ df64 H_sh[NX][NX];
+    __shared__ df64 A_sh[NX][NX];
+    __shared__ df64 S_sh[NX][NX];
+    __shared__ df64 rhs_sh[NX];
+    __shared__ float sh_met_out[4]; // c2s, c2n, r2s, r2n
+    __shared__ bool  sh_skip;
+    __shared__ bool  sh_chol_ok;
 
     // Parallel load of H_fp32 -> H_sh & A_sh (undoing S_SCALE^2 = 1e-6!)
     const float* Hp = H_fp32 + (size_t)p * NX * NX;
     const float* gp = g_fp32 + (size_t)p * NX;
-    const double inv_s2_scale = 1.0 / ((double)S_SCALE * (double)S_SCALE);
+    const df64 inv_s2_scale(1.0f / (S_SCALE * S_SCALE));
+    #pragma unroll 1
     for (int ij = tid; ij < NX * NX; ij += blockDim.x) {
         int i = ij / NX, j = ij % NX;
-        double v = 0.5 * ((double)Hp[j * NX + i] + (double)Hp[i * NX + j]) * inv_s2_scale;
+        df64 v = df64_mul(df64(0.5f * (Hp[j * NX + i] + Hp[i * NX + j])), inv_s2_scale);
         H_sh[i][j] = v;
         A_sh[i][j] = v;
     }
-    if (tid < NX) rhs_sh[tid] = (double)gp[tid] * inv_s2_scale;
+    if (tid < NX) rhs_sh[tid] = df64_mul(df64(gp[tid]), inv_s2_scale);
     __syncthreads();
 
     if (tid == 0) {
         sh_skip = false;
-        double c2s = sh_c2s[0], c2s_eff = sh_c2se[0], r2s = sh_r2s[0], rs_max = sh_rmx_s[0]; int ns = sh_ns[0];
-        double c2n = sh_c2n[0], r2n = sh_r2n[0], rn_max = sh_rmx_n[0]; int nn = sh_nn[0];
-        sh_c2s[0]  = (ns > 0) ? (c2s / ns) : 0.0;
-        sh_c2n[0]  = (nn > 0) ? (c2n / nn) : 0.0;
-        sh_r2s[0]  = (ns > 0) ? (100.0 * sqrt(r2s / ns) / rs_max) : 0.0;
-        sh_r2n[0]  = (nn > 0) ? (100.0 * sqrt(r2n / nn) / rn_max) : 0.0;
+        float c2s = df64_to_f32(sh_c2s[0]);
+        float c2s_eff = df64_to_f32(sh_c2se[0]);
+        float r2s = df64_to_f32(sh_r2s[0]);
+        float rs_max = sh_rmx_s[0]; int ns = sh_ns[0];
+        float c2n = df64_to_f32(sh_c2n[0]);
+        float r2n = df64_to_f32(sh_r2n[0]);
+        float rn_max = sh_rmx_n[0]; int nn = sh_nn[0];
+        sh_met_out[0] = (ns > 0) ? (c2s / (float)ns) : 0.0f;
+        sh_met_out[1] = (nn > 0) ? (c2n / (float)nn) : 0.0f;
+        sh_met_out[2] = (ns > 0) ? (100.0f * sqrtf(r2s / (float)ns) / rs_max) : 0.0f;
+        sh_met_out[3] = (nn > 0) ? (100.0f * sqrtf(r2n / (float)nn) / rn_max) : 0.0f;
 
         float* x = x_cur + p * NX;
         const float* xp = x_pri + p * NX;
         float* xb = x_best + p * NX;
 
         // 1. First-order Tikhonov smoothness on 12-layer CH4 scaling s[0..11]: gamma * L1^T L1
-        double gam = (double)tikhonov_gamma;
-        double j_reg = 0.0;
+        df64 gam(tikhonov_gamma);
+        df64 j_reg(0.0f);
+        #pragma unroll 1
         for (int l = 0; l < N_SWIR_LAY - 1; ++l) {
-            double ds = (double)(x[l + 1] - x[l]) - (double)(xp[l + 1] - xp[l]);
-            j_reg += gam * ds * ds;
-            A_sh[l][l]         += gam;
-            A_sh[l + 1][l + 1] += gam;
-            A_sh[l][l + 1]     -= gam;
-            A_sh[l + 1][l]     -= gam;
-            rhs_sh[l]     += gam * ds;
-            rhs_sh[l + 1] -= gam * ds;
+            df64 ds = df64_sub(df64(x[l + 1] - x[l]), df64(xp[l + 1] - xp[l]));
+            j_reg = df64_add(j_reg, df64_mul(gam, df64_mul(ds, ds)));
+            A_sh[l][l]         = df64_add(A_sh[l][l], gam);
+            A_sh[l + 1][l + 1] = df64_add(A_sh[l + 1][l + 1], gam);
+            A_sh[l][l + 1]     = df64_sub(A_sh[l][l + 1], gam);
+            A_sh[l + 1][l]     = df64_sub(A_sh[l + 1][l], gam);
+            df64 gds = df64_mul(gam, ds);
+            rhs_sh[l]     = df64_add(rhs_sh[l], gds);
+            rhs_sh[l + 1] = df64_sub(rhs_sh[l + 1], gds);
         }
+        #pragma unroll 1
         for (int l = 0; l < N_SWIR_LAY; ++l) {
-            double p_w = 0.25;
-            double d = (double)(x[l] - xp[l]);
-            j_reg += p_w * d * d;
-            A_sh[l][l] += p_w;
-            rhs_sh[l]  -= p_w * d;
+            df64 p_w(0.25f);
+            df64 d(x[l] - xp[l]);
+            j_reg = df64_add(j_reg, df64_mul(p_w, df64_mul(d, d)));
+            A_sh[l][l] = df64_add(A_sh[l][l], p_w);
+            rhs_sh[l]  = df64_sub(rhs_sh[l], df64_mul(p_w, d));
         }
 
-        // 2. Diagonal priors for non-CH4 parameters (RemoTeC aerosol regularization + quadratic NIR albedo!)
-        double inv_s2[NX];
-        for (int k = 0; k < NX; ++k) inv_s2[k] = 0.0;
-        inv_s2[12] = 1.0 / (5.0 * 5.0);
-        inv_s2[13] = 1.0 / (5.0 * 5.0);
-        inv_s2[14] = 1.0 / (1.0 * 1.0);
-        inv_s2[15] = 1.0 / (0.5 * 0.5);
-        inv_s2[16] = 1.0 / (0.25 * 0.25);
-        inv_s2[17] = 1.0 / (0.05 * 0.05);
-        inv_s2[18] = 1.0 / (0.05 * 0.05);
+        // 2. Diagonal priors for non-CH4 parameters
+        float inv_s2[NX];
+        #pragma unroll 1
+        for (int k = 0; k < NX; ++k) inv_s2[k] = 0.0f;
+        inv_s2[12] = 1.0f / (5.0f * 5.0f);
+        inv_s2[13] = 1.0f / (5.0f * 5.0f);
+        inv_s2[14] = 1.0f;
+        inv_s2[15] = 1.0f / (0.5f * 0.5f);
+        inv_s2[16] = 1.0f / (0.25f * 0.25f);
+        inv_s2[17] = 1.0f / (0.05f * 0.05f);
+        inv_s2[18] = 1.0f / (0.05f * 0.05f);
         if (full_physics) {
-            inv_s2[19] = fix_l2_aer ? 1.0e12 : 4.0;
-            inv_s2[20] = fix_l2_aer ? 1.0e12 : 400.0;
-            inv_s2[21] = fix_l2_aer ? 1.0e12 : 2000.0;
-            inv_s2[22] = 1.0 / (1.0 * 1.0);
-            inv_s2[23] = 1.0 / (0.5 * 0.5);
-            inv_s2[24] = 1.0 / (0.04 * 0.04);
-            inv_s2[25] = 1.0 / (0.005 * 0.005);
-            inv_s2[26] = 1.0 / (0.25 * 0.25);
+            inv_s2[19] = fix_l2_aer ? 1.0e12f : 4.0f;
+            inv_s2[20] = fix_l2_aer ? 1.0e12f : 400.0f;
+            inv_s2[21] = fix_l2_aer ? 1.0e12f : 2000.0f;
+            inv_s2[22] = 1.0f;
+            inv_s2[23] = 1.0f / (0.5f * 0.5f);
+            inv_s2[24] = 1.0f / (0.04f * 0.04f);
+            inv_s2[25] = 1.0f / (0.005f * 0.005f);
+            inv_s2[26] = 1.0f / (0.25f * 0.25f);
         } else {
-            for (int k = 19; k < NX; ++k) inv_s2[k] = 1.0e12;
+            #pragma unroll 1
+            for (int k = 19; k < 27; ++k) inv_s2[k] = 1.0e12f;
         }
+        float eof_sw = has_eof ? (1.0f / (4.0f * 4.0f)) : 1.0e12f;
+        float eof_nw = (has_eof && full_physics) ? (1.0f / (4.0f * 4.0f)) : 1.0e12f;
+        inv_s2[27] = eof_sw; inv_s2[28] = eof_sw;
+        inv_s2[29] = eof_nw; inv_s2[30] = eof_nw;
+        #pragma unroll 1
         for (int k = 12; k < NX; ++k) {
-            double d = (double)(x[k] - xp[k]);
-            if (full_physics || k < 19) j_reg += inv_s2[k] * d * d;
-            A_sh[k][k] += inv_s2[k];
-            rhs_sh[k]  -= inv_s2[k] * d;
+            df64 d(x[k] - xp[k]);
+            df64 w(inv_s2[k]);
+            if ((k < 19) || (full_physics && k < 27) || (has_eof && k < 29) || (has_eof && full_physics && k >= 29)) {
+                j_reg = df64_add(j_reg, df64_mul(w, df64_mul(d, d)));
+            }
+            A_sh[k][k] = df64_add(A_sh[k][k], w);
+            rhs_sh[k]  = df64_sub(rhs_sh[k], df64_mul(w, d));
         }
 
-        double total_cost = c2s_eff + c2n + j_reg;
+        float total_cost = c2s_eff + c2n + df64_to_f32(j_reg);
 
         // Cost-checked Levenberg-Marquardt acceptance / rejection!
-        if (!final_pass && iter_idx > 0 && total_cost > cost_best[p] * 1.0005) {
+        if (!final_pass && iter_idx > 0 && total_cost > cost_best[p] * 1.0005f) {
             for (int k = 0; k < NX; ++k) x[k] = xb[k];
             lm_lam[p] = fminf(1.0e4f, lm_lam[p] * 6.0f);
             sh_skip = true;
@@ -1508,161 +1717,198 @@ __global__ void k_lm_step_and_metrics(
             if (!final_pass) {
                 cost_best[p] = total_cost;
                 for (int k = 0; k < NX; ++k) xb[k] = x[k];
-            } else if (total_cost > cost_best[p] * 1.005) {
+            } else if (total_cost > cost_best[p] * 1.005f) {
                 for (int k = 0; k < NX; ++k) x[k] = xb[k];
             }
 
-            // Damp CH4 (0..11) on data Hessian H_sh (so Tikhonov 2*gamma never chokes column step),
-            // and non-CH4 (12..26) on A_sh for rock-solid NIR/aerosol stability!
-            double lam = final_pass ? 0.0 : (double)lm_lam[p];
             if (!final_pass) {
+                df64 lam(lm_lam[p]);
+                #pragma unroll 1
                 for (int i = 0; i < N_SWIR_LAY; ++i) {
-                    A_sh[i][i] += lam * (fabs(H_sh[i][i]) + 1.0);
+                    df64 dH(fabsf(H_sh[i][i].hi) + 1.0f);
+                    A_sh[i][i] = df64_add(A_sh[i][i], df64_mul(lam, dH));
                 }
+                #pragma unroll 1
                 for (int i = N_SWIR_LAY; i < NX; ++i) {
-                    A_sh[i][i] += lam * (fabs(A_sh[i][i]) + 1.0);
+                    df64 dA(fabsf(A_sh[i][i].hi) + 1.0f);
+                    A_sh[i][i] = df64_add(A_sh[i][i], df64_mul(lam, dA));
                 }
             }
-
-            // In-place FP64 Cholesky factorization A_sh = L L^T (lower triangle of A_sh stores L!)
-            bool chol_ok = true;
-            for (int i = 0; i < NX; ++i) {
-                for (int j = 0; j <= i; ++j) {
-                    double s = A_sh[i][j];
-                    for (int k = 0; k < j; ++k) s -= A_sh[i][k] * A_sh[j][k];
-                    if (i == j) {
-                        if (s <= 1e-18) { s = 1e-12; chol_ok = false; }
-                        A_sh[i][j] = sqrt(s);
-                    } else {
-                        A_sh[i][j] = s / A_sh[j][j];
-                    }
-                }
-            }
-            sh_chol_ok = chol_ok;
+            sh_chol_ok = true;
         }
     }
     __syncthreads();
     if (sh_skip) return;
 
+    // Parallel column-wise df64 Cholesky factorization A_sh = L L^T (ZERO FP64!)
+    #pragma unroll 1
+    for (int j = 0; j < NX; ++j) {
+        if (tid == 0) {
+            df64 s = A_sh[j][j];
+            #pragma unroll 1
+            for (int k = 0; k < j; ++k) s = df64_sub(s, df64_mul(A_sh[j][k], A_sh[j][k]));
+            if (s.hi <= 1e-18f) { s = df64(1e-12f); sh_chol_ok = false; }
+            A_sh[j][j] = df64_sqrt(s);
+        }
+        __syncthreads();
+        if (tid > j && tid < NX) {
+            int i = tid;
+            df64 s = A_sh[i][j];
+            #pragma unroll 1
+            for (int k = 0; k < j; ++k) s = df64_sub(s, df64_mul(A_sh[i][k], A_sh[j][k]));
+            A_sh[i][j] = df64_div(s, A_sh[j][j]);
+        }
+        __syncthreads();
+    }
+
     const DevPixel& P = px[p];
     if (!final_pass) {
         if (tid == 0) {
             float* x = x_cur + p * NX;
-            double yv[NX], dx[NX];
+            df64 yv[NX], dx_df[NX];
+            #pragma unroll 1
             for (int i = 0; i < NX; ++i) {
-                double s = rhs_sh[i];
-                for (int k = 0; k < i; ++k) s -= A_sh[i][k] * yv[k];
-                yv[i] = s / A_sh[i][i];
+                df64 s = rhs_sh[i];
+                #pragma unroll 1
+                for (int k = 0; k < i; ++k) s = df64_sub(s, df64_mul(A_sh[i][k], yv[k]));
+                yv[i] = df64_div(s, A_sh[i][i]);
             }
+            #pragma unroll 1
             for (int i = NX - 1; i >= 0; --i) {
-                double s = yv[i];
-                for (int k = i + 1; k < NX; ++k) s -= A_sh[k][i] * dx[k];
-                dx[i] = s / A_sh[i][i];
+                df64 s = yv[i];
+                #pragma unroll 1
+                for (int k = i + 1; k < NX; ++k) s = df64_sub(s, df64_mul(A_sh[k][i], dx_df[k]));
+                dx_df[i] = df64_div(s, A_sh[i][i]);
             }
+            float dx[NX];
+            #pragma unroll 1
+            for (int i = 0; i < NX; ++i) dx[i] = df64_to_f32(dx_df[i]);
 
-            double max_ch4_step = 0.0, d_ch4_col = 0.0;
+            float max_ch4_step = 0.0f, d_ch4_col = 0.0f;
+            #pragma unroll 1
             for (int l = 0; l < N_SWIR_LAY; ++l) {
-                double step = fmax(-0.25, fmin(0.25, dx[l]));
-                float x_new = fminf(2.5f, fmaxf(0.15f, x[l] + (float)step));
-                double act = (double)x_new - (double)x[l];
+                float step = fmaxf(-0.25f, fminf(0.25f, dx[l]));
+                float x_new = fminf(2.5f, fmaxf(0.15f, x[l] + step));
+                float act = x_new - x[l];
                 x[l] = x_new;
-                max_ch4_step = fmax(max_ch4_step, fabs(act));
-                d_ch4_col += act * (double)P.ch4_ap[l];
+                max_ch4_step = fmaxf(max_ch4_step, fabsf(act));
+                d_ch4_col += act * P.ch4_ap[l];
             }
-            double d_xch4_ppb = fabs(1.0e9 * d_ch4_col / fmax(1.0, (double)P.air_tot));
+            float d_xch4_ppb = fabsf(1.0e9f * d_ch4_col / fmaxf(1.0f, P.air_tot));
 
-            x[12] = fminf(8.0f,  fmaxf(0.01f, x[12] + (float)fmax(-0.5, fmin(0.5, dx[12]))));
-            x[13] = fminf(10.0f, fmaxf(0.05f, x[13] + (float)fmax(-0.5, fmin(0.5, dx[13]))));
-            double d_aS0 = fmax(-0.15, fmin(0.15, dx[14]));
-            x[14] = fminf(0.95f, fmaxf(0.005f, x[14] + (float)d_aS0));
-            x[15] = fminf(0.40f, fmaxf(-0.40f, x[15] + (float)fmax(-0.10, fmin(0.10, dx[15]))));
-            x[16] = fminf(0.30f, fmaxf(-0.30f, x[16] + (float)fmax(-0.10, fmin(0.10, dx[16]))));
-            x[17] = fminf(0.10f, fmaxf(-0.10f, x[17] + (float)fmax(-0.02, fmin(0.02, dx[17]))));
-            x[18] = fminf(0.10f, fmaxf(-0.10f, x[18] + (float)fmax(-0.02, fmin(0.02, dx[18]))));
+            x[12] = fminf(8.0f,  fmaxf(0.01f, x[12] + fmaxf(-0.5f, fminf(0.5f, dx[12]))));
+            x[13] = fminf(10.0f, fmaxf(0.05f, x[13] + fmaxf(-0.5f, fminf(0.5f, dx[13]))));
+            float d_aS0 = fmaxf(-0.15f, fminf(0.15f, dx[14]));
+            x[14] = fminf(0.95f, fmaxf(0.005f, x[14] + d_aS0));
+            x[15] = fminf(0.40f, fmaxf(-0.40f, x[15] + fmaxf(-0.10f, fminf(0.10f, dx[15]))));
+            x[16] = fminf(0.30f, fmaxf(-0.30f, x[16] + fmaxf(-0.10f, fminf(0.10f, dx[16]))));
+            x[17] = fminf(0.10f, fmaxf(-0.10f, x[17] + fmaxf(-0.02f, fminf(0.02f, dx[17]))));
+            x[18] = fminf(0.10f, fmaxf(-0.10f, x[18] + fmaxf(-0.02f, fminf(0.02f, dx[18]))));
 
-            double d_aod = 0.0, d_alp = 0.0, d_za = 0.0, d_aN0 = 0.0;
+            float d_aod = 0.0f, d_alp = 0.0f, d_za = 0.0f, d_aN0 = 0.0f;
             if (full_physics) {
-                d_aod = fmax(-0.5, fmin(0.5, dx[19]));
-                d_alp = fmax(-0.3, fmin(0.3, dx[20]));
-                d_za  = fmax(-1.0, fmin(1.0, dx[21]));
-                d_aN0 = fmax(-0.15, fmin(0.15, dx[22]));
-                x[19] = fminf(0.70f,  fmaxf(-5.50f, x[19] + (float)d_aod));
-                x[20] = fminf(5.45f,  fmaxf(2.55f,  x[20] + (float)d_alp));
-                x[21] = fminf(11.5f,  fmaxf(0.35f,  x[21] + (float)d_za));
-                x[22] = fminf(0.95f,  fmaxf(0.005f, x[22] + (float)d_aN0));
-                x[23] = fminf(0.40f,  fmaxf(-0.40f, x[23] + (float)fmax(-0.10, fmin(0.10, dx[23]))));
-                x[24] = fminf(0.08f,  fmaxf(-0.08f, x[24] + (float)fmax(-0.02, fmin(0.02, dx[24]))));
-                x[25] = fminf(0.05f,  fmaxf(0.0f,   x[25] + (float)fmax(-0.008, fmin(0.008, dx[25]))));
-                x[26] = fminf(0.30f,  fmaxf(-0.30f, x[26] + (float)fmax(-0.10, fmin(0.10, dx[26]))));
+                d_aod = fmaxf(-0.5f, fminf(0.5f, dx[19]));
+                d_alp = fmaxf(-0.3f, fminf(0.3f, dx[20]));
+                d_za  = fmaxf(-1.0f, fminf(1.0f, dx[21]));
+                d_aN0 = fmaxf(-0.15f, fminf(0.15f, dx[22]));
+                x[19] = fminf(0.70f,  fmaxf(-5.50f, x[19] + d_aod));
+                x[20] = fminf(5.45f,  fmaxf(2.55f,  x[20] + d_alp));
+                x[21] = fminf(11.5f,  fmaxf(0.35f,  x[21] + d_za));
+                x[22] = fminf(0.95f,  fmaxf(0.005f, x[22] + d_aN0));
+                x[23] = fminf(0.40f,  fmaxf(-0.40f, x[23] + fmaxf(-0.10f, fminf(0.10f, dx[23]))));
+                x[24] = fminf(0.08f,  fmaxf(-0.08f, x[24] + fmaxf(-0.02f, fminf(0.02f, dx[24]))));
+                x[25] = fminf(0.05f,  fmaxf(0.0f,   x[25] + fmaxf(-0.008f, fminf(0.008f, dx[25]))));
+                x[26] = fminf(0.30f,  fmaxf(-0.30f, x[26] + fmaxf(-0.10f, fminf(0.10f, dx[26]))));
+            }
+            if (has_eof) {
+                for (int k = 27; k < 29; ++k) x[k] = fminf(12.0f, fmaxf(-12.0f, x[k] + fmaxf(-3.0f, fminf(3.0f, dx[k]))));
+                if (full_physics) {
+                    for (int k = 29; k < 31; ++k) x[k] = fminf(12.0f, fmaxf(-12.0f, x[k] + fmaxf(-3.0f, fminf(3.0f, dx[k]))));
+                }
             }
             n_iter_out[p] += 1;
             lm_lam[p] = sh_chol_ok ? fmaxf(0.02f, lm_lam[p] * 0.35f) : fminf(100.0f, lm_lam[p] * 4.0f);
-            double d_aod_lin = fabs(d_aod) * expf(x[19]);
-            bool aer_conv = (!full_physics) || (d_aod_lin < 0.002 && fabs(d_alp) < 0.02 && fabs(d_za) < 0.05 && fabs(d_aN0) < 5e-4);
-            if (sh_chol_ok && n_iter_out[p] >= 3 && d_xch4_ppb < 0.35 && max_ch4_step < 3.5e-3 && fabs(d_aS0) < 5e-4 && aer_conv) {
+            float d_aod_lin = fabsf(d_aod) * expf(x[19]);
+            bool aer_conv = (!full_physics) || (d_aod_lin < 0.002f && fabsf(d_alp) < 0.02f && fabsf(d_za) < 0.05f && fabsf(d_aN0) < 5e-4f);
+            if (sh_chol_ok && n_iter_out[p] >= 3 && d_xch4_ppb < 0.35f && max_ch4_step < 3.5e-3f && fabsf(d_aS0) < 5e-4f && aer_conv) {
                 conv_flag[p] = 1;
             }
         }
     } else {
-        // Final pass: 27-way parallel Cholesky back-substitution for S_sh = (L L^T)^{-1}!
+        // Final pass: 27-way parallel df64 Cholesky back-substitution for S_sh = (L L^T)^{-1}!
         if (tid < NX) {
             int col = tid;
-            double yv[NX], xv[NX];
+            df64 yv[NX], xv[NX];
+            #pragma unroll 1
             for (int i = 0; i < NX; ++i) {
-                double s = (i == col) ? 1.0 : 0.0;
-                for (int k = 0; k < i; ++k) s -= A_sh[i][k] * yv[k];
-                yv[i] = s / A_sh[i][i];
+                df64 s((i == col) ? 1.0f : 0.0f);
+                #pragma unroll 1
+                for (int k = 0; k < i; ++k) s = df64_sub(s, df64_mul(A_sh[i][k], yv[k]));
+                yv[i] = df64_div(s, A_sh[i][i]);
             }
+            #pragma unroll 1
             for (int i = NX - 1; i >= 0; --i) {
-                double s = yv[i];
-                for (int k = i + 1; k < NX; ++k) s -= A_sh[k][i] * xv[k];
-                xv[i] = s / A_sh[i][i];
+                df64 s = yv[i];
+                #pragma unroll 1
+                for (int k = i + 1; k < NX; ++k) s = df64_sub(s, df64_mul(A_sh[k][i], xv[k]));
+                xv[i] = df64_div(s, A_sh[i][i]);
             }
+            #pragma unroll 1
             for (int i = 0; i < NX; ++i) S_sh[i][col] = xv[i];
         }
         __syncthreads();
 
         if (tid == 0) {
-            double h_vec[N_SWIR_LAY];
-            for (int l = 0; l < N_SWIR_LAY; ++l) h_vec[l] = 1.0e9 * (double)P.ch4_ap[l] / fmax(1.0, (double)P.air_tot);
-            double var_xch4 = 0.0;
+            float h_vec[N_SWIR_LAY];
+            float inv_air = 1.0e9f / fmaxf(1.0f, P.air_tot);
+            #pragma unroll 1
+            for (int l = 0; l < N_SWIR_LAY; ++l) h_vec[l] = P.ch4_ap[l] * inv_air;
+            df64 var_xch4(0.0f);
+            #pragma unroll 1
             for (int i = 0; i < N_SWIR_LAY; ++i)
+                #pragma unroll 1
                 for (int j = 0; j < N_SWIR_LAY; ++j)
-                    var_xch4 += h_vec[i] * S_sh[i][j] * h_vec[j];
-            double prec_ppb = sqrt(fmax(0.0, var_xch4));
+                    var_xch4 = df64_add(var_xch4, df64_mul(df64(h_vec[i] * h_vec[j]), S_sh[i][j]));
+            float prec_ppb = sqrtf(fmaxf(0.0f, df64_to_f32(var_xch4)));
 
-            double dfs_ch4 = 0.0, dfs_aer = 0.0;
-            double col_ak[N_SWIR_LAY];
+            float dfs_ch4 = 0.0f, dfs_aer = 0.0f;
+            float col_ak[N_SWIR_LAY];
+            #pragma unroll 1
             for (int l = 0; l < N_SWIR_LAY; ++l) {
-                double a_ll = 0.0;
-                for (int k = 0; k < NX; ++k) a_ll += S_sh[l][k] * H_sh[k][l];
-                dfs_ch4 += a_ll;
+                df64 a_ll(0.0f);
+                #pragma unroll 1
+                for (int k = 0; k < NX; ++k) a_ll = df64_add(a_ll, df64_mul(S_sh[l][k], H_sh[k][l]));
+                dfs_ch4 += df64_to_f32(a_ll);
 
-                double num = 0.0;
+                df64 num(0.0f);
+                #pragma unroll 1
                 for (int i = 0; i < N_SWIR_LAY; ++i) {
-                    double a_il = 0.0;
-                    for (int k = 0; k < NX; ++k) a_il += S_sh[i][k] * H_sh[k][l];
-                    num += (double)P.ch4_ap[i] * a_il;
+                    df64 a_il(0.0f);
+                    #pragma unroll 1
+                    for (int k = 0; k < NX; ++k) a_il = df64_add(a_il, df64_mul(S_sh[i][k], H_sh[k][l]));
+                    num = df64_add(num, df64_mul(df64(P.ch4_ap[i]), a_il));
                 }
-                col_ak[l] = num / fmax(1e-12, (double)P.ch4_ap[l]);
+                col_ak[l] = df64_to_f32(num) / fmaxf(1e-12f, P.ch4_ap[l]);
             }
             if (full_physics) {
+                #pragma unroll 1
                 for (int l = 19; l <= 21; ++l) {
-                    double a_ll = 0.0;
-                    for (int k = 0; k < NX; ++k) a_ll += S_sh[l][k] * H_sh[k][l];
-                    dfs_aer += a_ll;
+                    df64 a_ll(0.0f);
+                    #pragma unroll 1
+                    for (int k = 0; k < NX; ++k) a_ll = df64_add(a_ll, df64_mul(S_sh[l][k], H_sh[k][l]));
+                    dfs_aer += df64_to_f32(a_ll);
                 }
             }
 
             float* om = out_metrics + p * 28;
-            om[0] = (float)prec_ppb;
-            om[1] = (float)sh_c2s[0];
-            om[2] = (float)sh_c2n[0];
-            om[3] = (float)sh_r2s[0];
-            om[4] = (float)sh_r2n[0];
-            om[5] = (float)dfs_ch4;
-            om[6] = (float)dfs_aer;
-            for (int l = 0; l < N_SWIR_LAY; ++l) om[7 + l] = (float)col_ak[l];
+            om[0] = prec_ppb;
+            om[1] = sh_met_out[0];
+            om[2] = sh_met_out[1];
+            om[3] = sh_met_out[2];
+            om[4] = sh_met_out[3];
+            om[5] = dfs_ch4;
+            om[6] = dfs_aer;
+            for (int l = 0; l < N_SWIR_LAY; ++l) om[7 + l] = col_ak[l];
         }
     }
 }
@@ -1703,12 +1949,16 @@ static void print_usage() {
 int main(int argc, char** argv) {
     std::string bd7_path, bd8_path, ir_sir_path, bd6_path, l2_path, met_path;
     std::string dem_path = "cache/global_dem_0p05deg.bin";
-    std::string swir_bun_p = "cache/swir_static_bundle.bin";
+    std::string swir_bun_p = "";
     std::string swir_isrf_p = "cache/swir_isrf_215.bin";
-    std::string o2a_bun_p = "cache/o2a_static_bundle.bin";
+    std::string swir_oss_lift_p = "cache/swir_oss_lift.bin";
+    std::string o2a_bun_p = "";
     std::string o2a_isrf_p = "cache/band6_isrf_448.bin";
+    std::string eof_path = "", dump_res_path = "";
+    int eof_mode = -1; // -1 = auto, 0 = off, 1 = on
     std::string mode_str = "auto", out_bin = "out/orbit_ch4.ch4out", out_nc, dump_spec;
-    int batch_sz = 64, max_iter = 7, max_pixels = 0, stride = 1, stokes = 1;
+    int batch_sz = 0, max_iter = 7, max_pixels = 0, stride = 1, stokes = 1;
+    int oss_mode = -1; // -1 = auto, 0 = LBL, 1 = OSS
     bool fix_l2_aer = false, standalone_l1b = false;
     float qa_min = 0.5f, gamma_tik = 4.0e4f, swir_floor = 0.002f;
     float lat_min = -90.0f, lat_max = 90.0f, lon_min = -180.0f, lon_max = 180.0f;
@@ -1745,13 +1995,46 @@ int main(int argc, char** argv) {
         else if (a == "--dump-spec") dump_spec = nxt();
         else if (a == "--fix-l2-aer") fix_l2_aer = true;
         else if (a == "--standalone-l1b") standalone_l1b = true;
+        else if (a == "--oss") oss_mode = 1;
+        else if (a == "--no-oss") oss_mode = 0;
+        else if (a == "--oss-lift") { swir_oss_lift_p = nxt(); oss_mode = 1; }
+        else if (a == "--eof") { eof_path = nxt(); eof_mode = 1; }
+        else if (a == "--no-eof") { eof_mode = 0; }
+        else if (a == "--dump-res") { dump_res_path = nxt(); }
         else { print_usage(); return 1; }
+    }
+    if (eof_mode == -1) {
+        FILE* fe = fopen("cache/ch4_eof_v1.bin", "rb");
+        if (fe) { fclose(fe); eof_path = "cache/ch4_eof_v1.bin"; eof_mode = 1; }
+        else    { eof_mode = 0; }
+    }
+    bool full_physics = (mode_str == "full-physics") || (mode_str == "auto" && !bd6_path.empty());
+    bool use_oss = false;
+    // Auto-enable OSS for SWIR-only (3,650 px/s, -0.12+-0.79 ppb parity);
+    // default Full-Physics to exact LBL unless --oss is explicitly passed!
+    if (oss_mode == 1 || (oss_mode == -1 && !full_physics)) {
+        FILE* f1 = fopen(swir_bun_p.empty() ? "cache/swir_oss_bundle.bin" : swir_bun_p.c_str(), "rb");
+        FILE* f2 = fopen(swir_oss_lift_p.c_str(), "rb");
+        if (f1 && f2) {
+            fclose(f1); fclose(f2);
+            use_oss = true;
+            if (swir_bun_p.empty()) swir_bun_p = "cache/swir_oss_bundle.bin";
+        } else {
+            if (f1) fclose(f1); if (f2) fclose(f2);
+            if (oss_mode == 1) { fprintf(stderr, "[ERR] --oss requested but missing cache/swir_oss_bundle.bin or %s\n", swir_oss_lift_p.c_str()); return 1; }
+        }
+    }
+    if (swir_bun_p.empty()) swir_bun_p = "cache/swir_static_bundle.bin";
+    if (batch_sz <= 0) batch_sz = use_oss ? 128 : 64;
+    if (o2a_bun_p.empty()) {
+        FILE* ft = fopen("cache/o2a_static_bundle_absco52.bin", "rb");
+        if (ft) { fclose(ft); o2a_bun_p = "cache/o2a_static_bundle_absco52.bin"; }
+        else    { o2a_bun_p = "cache/o2a_static_bundle.bin"; }
     }
     if (bd7_path.empty() || bd8_path.empty() || ir_sir_path.empty()) {
         print_usage(); return 1;
     }
 
-    bool full_physics = (mode_str == "full-physics") || (mode_str == "auto" && !bd6_path.empty());
     if (full_physics && bd6_path.empty()) {
         fprintf(stderr, "[ERR] --mode full-physics requires --bd6\n"); return 1;
     }
@@ -1761,7 +2044,14 @@ int main(int argc, char** argv) {
     // 1. Load static bundles
     SwirStaticBundle swir_bun;
     SwirIsrfBundle swir_isrf;
+    SwirOssLift swir_oss_lift;
     if (!swir_bun.load(swir_bun_p) || !swir_isrf.load(swir_isrf_p)) return 1;
+    if (use_oss) {
+        if (!swir_oss_lift.load(swir_oss_lift_p)) return 1;
+        printf("[SWIR-OSS] Active: N_oss=%u (vs %u full LBL, %.2fx spectral compression) | batch=%d\n",
+               swir_oss_lift.N_oss, swir_oss_lift.N_hr_full,
+               (double)swir_oss_lift.N_hr_full / std::max(1u, swir_oss_lift.N_oss), batch_sz);
+    }
     O2aStaticBundle o2a_bun;
     O2aIsrfBundle o2a_isrf;
     if (full_physics) {
@@ -1849,6 +2139,36 @@ int main(int argc, char** argv) {
     CHECK_CUDA(cudaMalloc(&d_row_tbl, 215 * sizeof(DevSwirRow)));
     CHECK_CUDA(cudaMemcpy(d_row_tbl, h_rows.data(), 215 * sizeof(DevSwirRow), cudaMemcpyHostToDevice));
 
+    float *d_eof_swir = nullptr, *d_eof_nir = nullptr;
+    bool has_eof = false;
+    if (eof_mode == 1 && !eof_path.empty()) {
+        s5p_swir::Ch4EofTable eof_tbl;
+        if (s5p_swir::load_ch4_eof(eof_path, orb, eof_tbl) && eof_tbl.loaded) {
+            has_eof = true;
+            CHECK_CUDA(cudaMalloc(&d_eof_swir, eof_tbl.eof_swir.size() * sizeof(float)));
+            CHECK_CUDA(cudaMemcpy(d_eof_swir, eof_tbl.eof_swir.data(), eof_tbl.eof_swir.size() * sizeof(float), cudaMemcpyHostToDevice));
+            if (full_physics) {
+                CHECK_CUDA(cudaMalloc(&d_eof_nir, eof_tbl.eof_nir.size() * sizeof(float)));
+                CHECK_CUDA(cudaMemcpy(d_eof_nir, eof_tbl.eof_nir.data(), eof_tbl.eof_nir.size() * sizeof(float), cudaMemcpyHostToDevice));
+            }
+        }
+    }
+
+    DevSwirOssCh* d_oss_ch = nullptr;
+    float *d_oss_W0 = nullptr, *d_oss_W1 = nullptr, *d_oss_W2 = nullptr;
+    if (use_oss) {
+        SwirOssIsrfTable oss_tbl;
+        s5p_swir::build_swir_oss_isrf(orb, swir_isrf, swir_oss_lift, oss_tbl);
+        CHECK_CUDA(cudaMalloc(&d_oss_ch, oss_tbl.ch_meta.size() * sizeof(DevSwirOssCh)));
+        CHECK_CUDA(cudaMalloc(&d_oss_W0, oss_tbl.W0.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_oss_W1, oss_tbl.W1.size() * sizeof(float)));
+        CHECK_CUDA(cudaMalloc(&d_oss_W2, oss_tbl.W2.size() * sizeof(float)));
+        CHECK_CUDA(cudaMemcpy(d_oss_ch, oss_tbl.ch_meta.data(), oss_tbl.ch_meta.size() * sizeof(DevSwirOssCh), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_oss_W0, oss_tbl.W0.data(), oss_tbl.W0.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_oss_W1, oss_tbl.W1.data(), oss_tbl.W1.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CHECK_CUDA(cudaMemcpy(d_oss_W2, oss_tbl.W2.data(), oss_tbl.W2.size() * sizeof(float), cudaMemcpyHostToDevice));
+    }
+
     // Optional NIR O2-A static GPU buffers
     float *d_n_wl_hr = nullptr, *d_n_rsig = nullptr, *d_n_rb2 = nullptr;
     float *d_n_a0 = nullptr, *d_n_a1 = nullptr, *d_n_a2 = nullptr, *d_n_Clut = nullptr;
@@ -1901,8 +2221,7 @@ int main(int argc, char** argv) {
     int   *d_anc_wl, *d_conv, *d_niter;
     float *d_R_hr, *d_dR_dA, *d_dR_dch4, *d_dR_dh2o, *d_dR_dco;
     float *d_R_p0 = nullptr, *d_R_p1 = nullptr, *d_R_p2 = nullptr;
-    float *d_x, *d_xp, *d_xbest, *d_lam, *d_metrics;
-    double *d_cost_best;
+    float *d_x, *d_xp, *d_xbest, *d_cost_best, *d_lam, *d_metrics;
 
     CHECK_CUDA(cudaMalloc(&d_px, Bmax * sizeof(DevPixel)));
     CHECK_CUDA(cudaMalloc(&d_iter_aer, Bmax * sizeof(DevIterAer)));
@@ -1930,7 +2249,7 @@ int main(int argc, char** argv) {
     CHECK_CUDA(cudaMalloc(&d_x, (size_t)Bmax * NX * 4));
     CHECK_CUDA(cudaMalloc(&d_xp, (size_t)Bmax * NX * 4));
     CHECK_CUDA(cudaMalloc(&d_xbest, (size_t)Bmax * NX * 4));
-    CHECK_CUDA(cudaMalloc(&d_cost_best, Bmax * sizeof(double)));
+    CHECK_CUDA(cudaMalloc(&d_cost_best, Bmax * sizeof(float)));
     CHECK_CUDA(cudaMalloc(&d_lam, Bmax * 4));
     CHECK_CUDA(cudaMalloc(&d_conv, Bmax * 4));
     CHECK_CUDA(cudaMalloc(&d_niter, Bmax * 4));
@@ -1970,6 +2289,13 @@ int main(int argc, char** argv) {
     std::vector<float> h_x(Bmax * NX), h_met(Bmax * 28);
     std::vector<int> h_conv(Bmax), h_niter(Bmax);
     std::vector<float> h_F_swir0, h_F_nir0;
+    std::vector<float> h_res_swir, h_res_nir, h_F_batch_s, h_F_batch_n;
+    if (!dump_res_path.empty()) {
+        h_res_swir.assign((size_t)P_tot * N_swir, 0.0f);
+        if (full_physics) h_res_nir.assign((size_t)P_tot * N_nir, 0.0f);
+        h_F_batch_s.resize((size_t)Bmax * N_swir);
+        if (full_physics) h_F_batch_n.resize((size_t)Bmax * N_nir);
+    }
 
     cudaEvent_t ev0, ev1;
     cudaEventCreate(&ev0); cudaEventCreate(&ev1);
@@ -2069,7 +2395,7 @@ int main(int argc, char** argv) {
             // 1. SWIR 2D-FPS anchors (refresh on it=0, it=2, final_pass) & fused 4-mode AD + 16-thread RBF + fused HR + fused ISRF!
             if (it == 0 || it == 2 || final_pass) {
                 k_swir_features<<<n_swir_hr_blk, 256>>>(B, N_hr, d_px, d_x, d_sig_ch4, d_sig_h2o, d_sig_co, d_u2_swir);
-                k_select_fps16<<<B, 256>>>(B, N_hr, d_u2_swir, d_anc_wl, d_anc_pts);
+                k_select_fps16<rt_core::N_ANC><<<B, 256>>>(B, N_hr, d_u2_swir, d_anc_wl, d_anc_pts);
             }
             if (stokes == 3) {
                 k_swir_ad_anchors_4x_vec3<<<dim3(rt_core::N_ANC, B, n_modes), 128>>>(
@@ -2080,40 +2406,50 @@ int main(int argc, char** argv) {
                     B, N_hr, final_pass, dp_aod, dp_alp, dp_za, d_conv, d_px, d_iter_aer, d_x, d_anc_wl,
                     d_ray_sig, d_ray_b2, d_sig_ch4, d_sig_h2o, d_sig_co, d_anc_pts, d_anc_vals);
             }
-            k_solve_rbf16_batch_4x<<<dim3(B, n_modes), 16>>>(B, final_pass, d_conv, d_anc_pts, d_anc_vals, d_rbf_w);
+            k_solve_rbf16_batch_4x<rt_core::N_ANC><<<dim3(B, n_modes), rt_core::N_ANC>>>(B, final_pass, d_conv, d_anc_pts, d_anc_vals, d_rbf_w);
             k_swir_hr_eval_fused<<<n_swir_hr_blk, 256>>>(
                 B, N_hr, full_physics, final_pass, d_conv,
                 d_px, d_iter_aer, d_x, d_wl_hr, d_ray_sig, d_ray_b2,
                 d_sig_ch4, d_sig_h2o, d_sig_co, d_anc_pts, d_rbf_w,
                 d_R_hr, d_dR_dA, d_dR_dch4, d_dR_dh2o, d_dR_dco, d_R_p0, d_R_p1, d_R_p2);
-            k_swir_convolve_fj_fused<<<dim3(N_swir, B), 32>>>(
-                B, N_swir, N_tot, N_hr, full_physics, final_pass,
-                swir_isrf.hdr.n_cwl7, swir_isrf.hdr.n_cwl8, swir_isrf.hdr.n_dwl,
-                swir_isrf.hdr.dwl_min, swir_isrf.hdr.dwl_max, swir_isrf.hdr.dwl_step,
-                swir_isrf.hdr.wl_min, swir_isrf.hdr.dwl_hr,
-                dp_aod, dp_alp, dp_za, swir_floor, d_conv,
-                d_b7_cwl, d_b8_cwl, d_sol_dw, d_b7_pk, d_b7_u16, d_b8_pk, d_b8_u16,
-                d_px, d_row_tbl, d_x, d_wl_hr,
-                d_R_hr, d_dR_dA, d_dR_dch4, d_dR_dh2o, d_dR_dco, d_R_p0, d_R_p1, d_R_p2,
-                d_R_swir, d_sig_swir, d_F_swir, d_Jw, d_rw);
+            if (use_oss) {
+                k_swir_convolve_fj_oss<<<dim3(N_swir, B), 32>>>(
+                    B, N_swir, N_tot, N_hr, full_physics, final_pass,
+                    dp_aod, dp_alp, dp_za, swir_floor, d_conv,
+                    d_oss_ch, d_oss_W0, d_oss_W1, d_oss_W2,
+                    d_px, d_row_tbl, d_x, d_wl_hr,
+                    d_R_hr, d_dR_dA, d_dR_dch4, d_dR_dh2o, d_dR_dco, d_R_p0, d_R_p1, d_R_p2,
+                    d_R_swir, d_sig_swir, d_eof_swir, d_F_swir, d_Jw, d_rw);
+            } else {
+                k_swir_convolve_fj_fused<<<dim3(N_swir, B), 32>>>(
+                    B, N_swir, N_tot, N_hr, full_physics, final_pass,
+                    swir_isrf.hdr.n_cwl7, swir_isrf.hdr.n_cwl8, swir_isrf.hdr.n_dwl,
+                    swir_isrf.hdr.dwl_min, swir_isrf.hdr.dwl_max, swir_isrf.hdr.dwl_step,
+                    swir_isrf.hdr.wl_min, swir_isrf.hdr.dwl_hr,
+                    dp_aod, dp_alp, dp_za, swir_floor, d_conv,
+                    d_b7_cwl, d_b8_cwl, d_sol_dw, d_b7_pk, d_b7_u16, d_b8_pk, d_b8_u16,
+                    d_px, d_row_tbl, d_x, d_wl_hr,
+                    d_R_hr, d_dR_dA, d_dR_dch4, d_dR_dh2o, d_dR_dco, d_R_p0, d_R_p1, d_R_p2,
+                    d_R_swir, d_sig_swir, d_eof_swir, d_F_swir, d_Jw, d_rw);
+            }
 
-            // 2. Full-Physics Coupled NIR Band-6 O2-A (fused 4-mode AD + 16-thread RBF + fused HR + ISRF -> Jw/rw)
+            // 2. Full-Physics Coupled NIR Band-6 O2-A (fused 4-mode AD + df64 RBF + fused HR + ISRF -> Jw/rw)
             if (full_physics) {
                 if (it == 0) {
                     k_nir_tau_and_features<<<n_nir_hr_blk, 256>>>(
                         B, N_hr_nir, d_px, d_x, d_sig_o2, d_n_rsig, d_n_a0, d_n_a1, d_n_a2, d_tau_o2, d_u2_nir);
-                    k_select_fps16<<<B, 256>>>(B, N_hr_nir, d_u2_nir, d_anc_wl_n, d_anc_pts_n);
+                    k_select_fps16<rt_core::N_ANC_NIR><<<B, 256>>>(B, N_hr_nir, d_u2_nir, d_anc_wl_n, d_anc_pts_n);
                 }
                 if (stokes == 3) {
-                    k_nir_ad_anchors_4x_vec3<<<dim3(rt_core::N_ANC, B, 4), 128>>>(
+                    k_nir_ad_anchors_4x_vec3<<<dim3(rt_core::N_ANC_NIR, B, 4), 128>>>(
                         B, N_hr_nir, final_pass, dp_aod, dp_alp, dp_za, d_conv, d_px, d_iter_aer, d_x, d_anc_wl_n,
                         d_n_rsig, d_n_rb2, d_tau_o2, d_anc_vals_n);
                 } else {
-                    k_nir_ad_anchors_4x<<<dim3(rt_core::N_ANC, B, 4), 64>>>(
+                    k_nir_ad_anchors_4x<<<dim3(rt_core::N_ANC_NIR, B, 4), 64>>>(
                         B, N_hr_nir, final_pass, dp_aod, dp_alp, dp_za, d_conv, d_px, d_iter_aer, d_x, d_anc_wl_n,
                         d_n_rsig, d_n_rb2, d_tau_o2, d_anc_vals_n);
                 }
-                k_solve_rbf16_batch_4x<<<dim3(B, 4), 16>>>(B, final_pass, d_conv, d_anc_pts_n, d_anc_vals_n, d_rbf_w_n);
+                k_solve_rbf16_batch_4x<rt_core::N_ANC_NIR><<<dim3(B, 4), rt_core::N_ANC_NIR>>>(B, final_pass, d_conv, d_anc_pts_n, d_anc_vals_n, d_rbf_w_n);
                 k_nir_hr_eval_fused<<<n_nir_hr_blk, 256>>>(
                     B, N_hr_nir, final_pass, d_conv,
                     d_px, d_iter_aer, d_x, d_n_wl_hr, d_n_rsig, d_n_rb2, d_tau_o2,
@@ -2124,7 +2460,7 @@ int main(int argc, char** argv) {
                     o2a_isrf.hdr.dwl_min, o2a_isrf.hdr.dwl_max, o2a_isrf.hdr.dwl_step, d_conv,
                     d_n_cwl, d_n_soldw, d_n_pk, d_n_u16, d_n_wl_hr, d_nir_row_tbl,
                     d_px, d_x, d_Rn_hr, d_dAF_nir, d_Rn_p0, d_Rn_p1, d_Rn_p2, dp_aod, dp_alp, dp_za,
-                    d_R_nir, d_sig_nir, d_F_nir, d_Jw, d_rw);
+                    d_R_nir, d_sig_nir, d_eof_nir, d_F_nir, d_Jw, d_rw);
             }
 
             // 3. Batched FP32 cuBLAS Normal Equations: H_p = Jw_p * Jw_p^T and g_p = Jw_p * rw_p!
@@ -2139,9 +2475,9 @@ int main(int argc, char** argv) {
                 d_rw, N_tot, (long long)N_tot,
                 &f_zero, d_g_fp32, NX, (long long)NX, B));
 
-            // 4. Coupled 27x27 Tikhonov-Rodgers FP64 Cholesky LM step + posterior covariance!
+            // 4. Coupled 31x31 Tikhonov-Rodgers df64 Cholesky LM step + posterior covariance!
             k_lm_step_and_metrics<<<B, 128>>>(
-                B, N_swir, N_nir, full_physics, fix_l2_aer, final_pass, it, gamma_tik, swir_floor,
+                B, N_swir, N_nir, full_physics, fix_l2_aer, has_eof, final_pass, it, gamma_tik, swir_floor,
                 d_px, d_R_swir, d_sig_swir, d_F_swir,
                 d_R_nir, d_sig_nir, d_F_nir, d_H_fp32, d_g_fp32,
                 d_x, d_xp, d_xbest, d_cost_best, d_lam, d_conv, d_niter, d_metrics);
@@ -2162,6 +2498,26 @@ int main(int argc, char** argv) {
         CHECK_CUDA(cudaMemcpy(h_met.data(), d_metrics, (size_t)B * 28 * 4, cudaMemcpyDeviceToHost));
         CHECK_CUDA(cudaMemcpy(h_conv.data(), d_conv, B * 4, cudaMemcpyDeviceToHost));
         CHECK_CUDA(cudaMemcpy(h_niter.data(), d_niter, B * 4, cudaMemcpyDeviceToHost));
+
+        if (!dump_res_path.empty()) {
+            CHECK_CUDA(cudaMemcpy(h_F_batch_s.data(), d_F_swir, (size_t)B * N_swir * 4, cudaMemcpyDeviceToHost));
+            if (full_physics) CHECK_CUDA(cudaMemcpy(h_F_batch_n.data(), d_F_nir, (size_t)B * N_nir * 4, cudaMemcpyDeviceToHost));
+            for (int i = 0; i < B; ++i) {
+                const float* xv = h_x.data() + i * NX;
+                float inv_as = 1.0f / std::max(0.02f, xv[14]);
+                for (int c = 0; c < N_swir; ++c) {
+                    size_t idx = (p0 + i) * N_swir + c;
+                    h_res_swir[idx] = (orb.sig_swir[idx] > 0.0f) ? ((orb.R_swir[idx] - h_F_batch_s[(size_t)i * N_swir + c]) * inv_as) : 0.0f;
+                }
+                if (full_physics) {
+                    float inv_an = 1.0f / std::max(0.02f, xv[22]);
+                    for (int m = 0; m < N_nir; ++m) {
+                        size_t idx = (p0 + i) * N_nir + m;
+                        h_res_nir[idx] = (orb.sig_nir[idx] > 0.0f) ? ((orb.R_nir[idx] - h_F_batch_n[(size_t)i * N_nir + m]) * inv_an) : 0.0f;
+                    }
+                }
+            }
+        }
 
         for (int i = 0; i < B; ++i) {
             const SwirPixel& s = orb.pixels[p0 + i];
@@ -2333,6 +2689,32 @@ int main(int argc, char** argv) {
 
     if (!out_bin.empty()) write_ch4out_binary(out_bin, hdr, results);
     if (!out_nc.empty())  nc4_ch4::write_cf18_netcdf4(out_nc, hdr, results);
+    if (!dump_res_path.empty()) {
+        FILE* fr = fopen(dump_res_path.c_str(), "wb");
+        if (fr) {
+            uint32_t ng_s = 215, ng_n = full_physics ? (uint32_t)std::min<size_t>(448, orb.nir_row_grid.size()) : 1u;
+            uint32_t rh[8] = {CH4R_MAGIC, 1u, (uint32_t)P_tot, (uint32_t)N_swir, (uint32_t)N_nir, ng_s, ng_n, 0u};
+            fwrite(rh, 4, 8, fr);
+            std::vector<float> wls(ng_s * N_swir, 0.0f), wln(ng_n * N_nir, 0.0f);
+            for (uint32_t g = 0; g < ng_s; ++g)
+                for (int c = 0; c < orb.row_grid[g].n_ch; ++c) wls[g * N_swir + c] = orb.row_grid[g].wl[c];
+            if (full_physics) {
+                for (uint32_t g = 0; g < ng_n; ++g)
+                    for (int m = 0; m < orb.nir_row_grid[g].n_ch; ++m) wln[g * N_nir + m] = orb.nir_row_grid[g].wl[m];
+            }
+            fwrite(wls.data(), 4, wls.size(), fr);
+            fwrite(wln.data(), 4, wln.size(), fr);
+            std::vector<int32_t> gs(P_tot), gn(P_tot);
+            for (size_t i = 0; i < P_tot; ++i) { gs[i] = orb.pixels[i].gpx; gn[i] = std::max(0, std::min((int)ng_n - 1, orb.pixels[i].bd6_gpx)); }
+            fwrite(gs.data(), 4, P_tot, fr);
+            fwrite(gn.data(), 4, P_tot, fr);
+            fwrite(h_res_swir.data(), 4, h_res_swir.size(), fr);
+            if (full_physics) fwrite(h_res_nir.data(), 4, h_res_nir.size(), fr);
+            else { std::vector<float> z(P_tot * N_nir, 0.0f); fwrite(z.data(), 4, z.size(), fr); }
+            fclose(fr);
+            printf("[RES-DUMP] Wrote %zu normalized residuals to %s\n", P_tot, dump_res_path.c_str());
+        }
+    }
 
     // Cleanup GPU resources cleanly
     cudaEventDestroy(ev0); cudaEventDestroy(ev1);
@@ -2348,6 +2730,9 @@ int main(int argc, char** argv) {
     cudaFree(d_u2_swir); cudaFree(d_anc_wl); cudaFree(d_anc_pts); cudaFree(d_anc_vals); cudaFree(d_rbf_w);
     cudaFree(d_R_hr); cudaFree(d_dR_dA); cudaFree(d_dR_dch4); cudaFree(d_dR_dh2o); cudaFree(d_dR_dco);
     cudaFree(d_x); cudaFree(d_xp); cudaFree(d_xbest); cudaFree(d_cost_best); cudaFree(d_lam); cudaFree(d_conv); cudaFree(d_niter); cudaFree(d_metrics);
+    if (use_oss) { cudaFree(d_oss_ch); cudaFree(d_oss_W0); cudaFree(d_oss_W1); cudaFree(d_oss_W2); }
+    if (d_eof_swir) cudaFree(d_eof_swir);
+    if (d_eof_nir)  cudaFree(d_eof_nir);
     if (full_physics) {
         cudaFree(d_R_p0); cudaFree(d_R_p1); cudaFree(d_R_p2);
         cudaFree(d_n_wl_hr); cudaFree(d_nir_row_tbl); cudaFree(d_n_rsig); cudaFree(d_n_rb2);

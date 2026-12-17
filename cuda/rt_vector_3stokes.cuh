@@ -245,7 +245,7 @@ __device__ void build_homog_layer_vec3(
     for (int ij = tid; ij < N_STR * N_STR; ij += bdim) {
         int i = ij / N_STR, j = ij % N_STR;
         float mi = mu_all[i], mj = mu_all[j];
-        float r_fac = 0.25f * ssa * (-expm1f(-fminf(80.0f, b0 * (1.0f / mi + 1.0f / mj)))) / (mi + mj);
+        float r_fac = 0.25f * ssa * rt_core::one_minus_exp_neg(b0 * (1.0f / mi + 1.0f / mj)) / (mi + mj);
         float dmu = mi - mj;
         float t_fac;
         if (fabsf(dmu) > 1e-4f) {
@@ -506,7 +506,7 @@ __device__ void solve_12lay_ad_anchor_vec3(
                     // d0m(muv) * d0p(mu0) matches Zm[0,0] for (I <- I)!
                     zm00 += a1 * gsf[3 * ch_s + l2 * N_STR + (NG + 1)] * gsf[0 * ch_s + l2 * N_STR + NG];
                 }
-                ss_m += 0.25f * ssa_tr * zm00 / (mu0 + muv) * (-expm1f(-tau_tr * M_geom)) * expf(-fminf(80.0f, tau_ab_tr * M_geom));
+                ss_m += 0.25f * ssa_tr * zm00 / (mu0 + muv) * rt_core::one_minus_exp_neg(tau_tr * M_geom) * expf(-fminf(80.0f, tau_ab_tr * M_geom));
                 tau_ab_tr += tau_tr;
             }
 
@@ -533,7 +533,7 @@ __device__ void solve_12lay_ad_anchor_vec3(
         }
 
         if (tid == 0) {
-            float az_w = (m == 0) ? 1.0f : (2.0f * cosf((float)m * raa_rad));
+            float az_w = (m == 0) ? 1.0f : (2.0f * __cosf((float)m * raa_rad));
             // (I <- I) reflectance from solar stream (NG) to view stream (NG+1)
             R_ad_tot   += az_w * Rt[((NG + 1) * ns) * D + (NG * ns)];
             R_ss_trunc += az_w * ss_m;

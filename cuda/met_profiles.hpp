@@ -203,6 +203,25 @@ inline float sample_dem_m(const DemGrid& d, float lat, float lon, bool* is_land_
     return (1.0f - wi) * ((1.0f - wj) * e00 + wj * e01) + wi * ((1.0f - wj) * e10 + wj * e11);
 }
 
+// Local 3x3 DEM elevation + topographic roughness sigma_z [m] (screens steep mountain relief / shadow!)
+inline void sample_dem_stats(const DemGrid& d, float lat, float lon, float& z_m, float& z_std_m, bool* is_land_opt = nullptr) {
+    z_m = sample_dem_m(d, lat, lon, is_land_opt);
+    int ic = std::max(0, std::min(d.n_lat - 1, (int)lroundf((lat - d.lat0) / d.dlat)));
+    int jc = std::max(0, std::min(d.n_lon - 1, (int)lroundf((lon - d.lon0) / d.dlon)));
+    float sum = 0.0f, sum2 = 0.0f;
+    int cnt = 0;
+    for (int di = -1; di <= 1; ++di) {
+        int ii = std::max(0, std::min(d.n_lat - 1, ic + di));
+        for (int dj = -1; dj <= 1; ++dj) {
+            int jj = (jc + dj + d.n_lon) % d.n_lon;
+            float e = std::max(0.0f, (float)d.elev_m[(size_t)ii * d.n_lon + jj]);
+            sum += e; sum2 += e * e; cnt++;
+        }
+    }
+    float mean = sum / std::max(1, cnt);
+    z_std_m = sqrtf(std::max(0.0f, sum2 / std::max(1, cnt) - mean * mean));
+}
+
 // Convert coarse synoptic met (sp, elev) -> smooth MSLP -> exact hypsometric Ps at high-res DEM elevation!
 inline void sample_pixel_hypsometric(
     const MetGrid* g, const DemGrid* dem, float lat, float lon, int doy,

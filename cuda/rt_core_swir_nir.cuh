@@ -31,6 +31,14 @@ static constexpr int N_STR = NG + 2; // 0..5 = GL6 streams, 6 = solar mu0, 7 = v
 static constexpr int N_MODES = 3;    // Fourier azimuth modes m = 0, 1, 2
 static constexpr int N_LAY = 12;
 static constexpr int N_ANC = 16;
+static constexpr int N_ANC_NIR = 12;
+
+// Pure-FP32 exact (1 - exp(-x)) for x >= 0 (avoids libdevice expm1f's FP64 DMUL on Turing!)
+__device__ __forceinline__ float one_minus_exp_neg(float x) {
+    if (x <= 0.0f) return 0.0f;
+    if (x < 2.0e-3f) return x * (1.0f - x * (0.5f - x * 0.16666667f));
+    return 1.0f - expf(-fminf(80.0f, x));
+}
 
 // 6-point Gauss-Legendre quadrature on (0, 1]
 __constant__ float c_gl_mu[NG] = {
@@ -144,7 +152,7 @@ __device__ __forceinline__ void eval_plm_norm(float mu, int m, float* plm) {
     }
 }
 
-// Fast 6x6 inverse Inv = (I - A)^{-1} on 6x6 row-major matrix A[36] using 36 threads (blockDim.x >= 64)
+// Fast 6x6 inverse Inv = (I - A)^{-1} on 6x6 row-major matrix A[36] using 36 threads (blockDim.x == 64)
 __device__ __forceinline__ void inv_I_minus_A_6x6(
     const float* __restrict__ A,   // [36]
     float* __restrict__ Inv,       // [36]
@@ -188,7 +196,6 @@ __device__ __forceinline__ void inv_I_minus_A_6x6(
         return;
     }
 
-    // Exact 6x6 Gauss-Jordan elimination
     if (tid < 36) {
         int i = tid / NG, j = tid % NG;
         M[tid] = ((i == j) ? 1.0f : 0.0f) - A[tid];
@@ -213,16 +220,17 @@ __device__ __forceinline__ void inv_I_minus_A_6x6(
     }
 }
 
-// Compute 6x6 matrix inverse (I - A)^{-1} * A in-place on 8x8 A[64] -> Q[64] (used by doubling)
+// Compute 6x6 matrix inverse (I - A)^{-1} * A in-place on 8x8 A[64] -> Q[64] (blockDim.x == 64)
 __device__ __forceinline__ void mat6_inv_solve_blk(
-    const float* __restrict__ A, // [64] (8x8), top-left 6x6 is A_gg
-    float* __restrict__ Q        // [64] (8x8): Q = (I - A)^{-1} * A = sum_{k>=1} A^k
+    const float* __restrict__ A,
+    float* __restrict__ Q
 ) {
     const int tid = threadIdx.x;
     __shared__ float A6[36], M[36], Inv[36], tmp_b[12];
     __shared__ bool trivial;
     if (tid == 0) {
         float tr = 0.0f;
+        #pragma unroll
         for (int i = 0; i < NG; ++i) tr += fabsf(A[i * N_STR + i]);
         trivial = (tr < 1e-4f);
     }
@@ -238,9 +246,7 @@ __device__ __forceinline__ void mat6_inv_solve_blk(
     }
     __syncthreads();
     inv_I_minus_A_6x6(A6, Inv, M);
-    // Q_gg = Inv - I
     if (tid < 36) { int i = tid / NG, j = tid % NG; Q[i * N_STR + j] = Inv[tid] - ((i == j) ? 1.0f : 0.0f); }
-    // Q_g2 = Inv * A_g2
     if (tid < 12) {
         int i = tid / 2, j = NG + (tid & 1);
         float s = 0.0f;
@@ -248,17 +254,16 @@ __device__ __forceinline__ void mat6_inv_solve_blk(
         for (int k = 0; k < NG; ++k) s = fmaf(Inv[i * NG + k], A[k * N_STR + j], s);
         Q[i * N_STR + j] = s;
     }
-    // Q_2g = A_2g * Inv
-    if (tid < 12) {
-        int ia = tid / NG, j = tid % NG;
+    if (tid >= 12 && tid < 24) {
+        int t2 = tid - 12;
+        int ia = t2 / NG, j = t2 % NG;
         float s = 0.0f;
         #pragma unroll
         for (int k = 0; k < NG; ++k) s = fmaf(A[(NG + ia) * N_STR + k], Inv[k * NG + j], s);
-        tmp_b[tid] = s;
+        tmp_b[t2] = s;
         Q[(NG + ia) * N_STR + j] = s;
     }
     __syncthreads();
-    // Q_22 = A_22 + A_2g * Inv * A_g2
     if (tid < 4) {
         int ia = tid / 2, ja = tid & 1;
         float s = 0.0f;
@@ -269,8 +274,7 @@ __device__ __forceinline__ void mat6_inv_solve_blk(
     __syncthreads();
 }
 
-// Matrix multiply C = A * B on 8x8 where inner sum runs ONLY over quadrature streams k = 0..NG-1!
-// (Because streams 6=mu0 and 7=muv have zero quadrature weight!)
+// Matrix multiply C = A * B on 8x8 where inner sum runs ONLY over quadrature streams k = 0..NG-1! (64 threads = 1 elem/thread)
 __device__ __forceinline__ void mm_quad_blk(
     const float* __restrict__ A, const float* __restrict__ B, float* __restrict__ C
 ) {
@@ -283,23 +287,18 @@ __device__ __forceinline__ void mm_quad_blk(
     __syncthreads();
 }
 
-// Build single homogeneous layer (R_lay, T_lay, E_lay) via infinitesimal initialization + doubling!
-// Convention: R[i, j] = reflectance from incident stream j to outgoing stream i (weighted by 2*w_j*mu_j for j<NG!).
-// Specifically, in de Haan / DISAMAR convention:
-//   Quad-weighted operator: M_op[i, j] = M_phys[i, j] * (2 * mu_j * w_j) for j < NG, and M_phys[i, j] for j >= NG!
-//   Then composition is simply matrix multiply over k = 0..NG-1!
+// Build single homogeneous layer (R_lay, T_lay, E_lay) via infinitesimal init + doubling (64 threads, ZERO FP64!)
 __device__ void build_homog_layer_ad(
     int m, float tau_orig, float ssa_orig, float af_orig, const float* __restrict__ chi_aer, float ray_b2,
-    const float* __restrict__ mu_all, // [8]
-    const float* __restrict__ wm_all, // [8]: 2*mu_j*w_j for j<6, 1.0 for j=6,7
-    const float* __restrict__ plm_all,// [8 * 6]
-    float* R, float* T, float* E,     // outputs [64], [64], [8]
-    float* AB, float* Q, float* U, float* Rn, float* Tn // scratch [64] each
+    const float* __restrict__ mu_all,
+    const float* __restrict__ wm_all,
+    const float* __restrict__ plm_all,
+    float* R, float* T, float* E,
+    float* AB, float* Q, float* U, float* Rn, float* Tn
 ) {
     const int tid = threadIdx.x;
     const int i = tid >> 3, j = tid & 7;
 
-    // Wiscombe delta-M truncation using exact Bohren-Huffman Mie moment chi_aer[6]!
     float f_tr = af_orig * chi_aer[NG];
     float tau = tau_orig * (1.0f - ssa_orig * f_tr);
     float ssa = (tau > 1e-30f) ? (ssa_orig * (1.0f - f_tr) / fmaxf(1e-7f, 1.0f - ssa_orig * f_tr)) : 0.0f;
@@ -312,7 +311,6 @@ __device__ void build_homog_layer_ad(
         return;
     }
 
-    // Build delta-M truncated phase moments beta_l = (2l+1) * chi_l' for l = 0..5
     float beta[NG];
     #pragma unroll
     for (int l = 0; l < NG; ++l) {
@@ -322,21 +320,10 @@ __device__ void build_homog_layer_ad(
         beta[l] = (float)(2 * l + 1) * chi_tr;
     }
 
-    // Choose number of doublings so starting scattering optical depth ssa * b0 <= 2.5e-3
-    // (1st-order single-scattering init is exact to <1e-6 for any tau when ssa*b0 <= 2.5e-3!)
-    __shared__ int sh_nd;
-    __shared__ float sh_b0;
-    if (tid == 0) {
-        int nd = 0;
-        float b = tau;
-        while (ssa * b > 2.5e-3f && nd < 22) { b *= 0.5f; ++nd; }
-        sh_nd = nd; sh_b0 = b;
-    }
-    __syncthreads();
-    int nd = sh_nd;
-    float b0 = sh_b0;
+    int nd = 0;
+    float b0 = tau;
+    while (ssa * b0 > 2.5e-3f && nd < 22) { b0 *= 0.5f; ++nd; }
 
-    // Phase matrix entries Z_minus (reflection, -mu_i, +mu_j) and Z_plus (transmission, +mu_i, +mu_j)
     float zm = 0.0f, zp = 0.0f;
     const float* pi = plm_all + i * NG;
     const float* pj = plm_all + j * NG;
@@ -348,71 +335,31 @@ __device__ void build_homog_layer_ad(
     }
     float mi = mu_all[i], mj = mu_all[j];
     float wj = wm_all[j];
-    // Infinitesimal layer initialization (exact 1st-order single scattering for optical depth b0):
-    // R_phys(i,j) = (ssa / (4*(mi+mj))) * Z_minus * (1 - exp(-b0*(1/mi + 1/mj)))
-    // T_phys(i,j) = (ssa / (4*(mi-mj))) * Z_plus  * (exp(-b0/mi) - exp(-b0/mj))   (or b0/mi * exp(-b0/mi) if mi==mj)
     float ei = expf(-fminf(80.0f, b0 / mi));
     float ej = expf(-fminf(80.0f, b0 / mj));
-    float r_fac = (-expm1f(-b0 * (1.0f / mi + 1.0f / mj))) / (mi + mj);
+    float r_fac = one_minus_exp_neg(b0 * (1.0f / mi + 1.0f / mj)) / (mi + mj);
     float dmu = mi - mj;
-    float t_fac;
-    if (fabsf(dmu) > 1e-4f) {
-        t_fac = (ei - ej) / dmu;
-    } else {
-        float mm = 0.5f * (mi + mj);
-        t_fac = (b0 / (mm * mm)) * expf(-b0 / mm);
-    }
-    // Wait: for diffuse operator R_op[i,j] = R_phys[i,j] * wm[j] where R_phys is normalized to reflectance (pi*I/(mu0*F0))!
-    // Check: for isotropic scatterer Z=1, R_ss = (ssa / (4*(mi+mj))) * (1 - e^{-b0(1/mi+1/mj)}).
-    // And in integral equation: R_add(i,j) = int_0^1 2*mu_k * R(i,k) * R(k,j) dmu_k -> weights 2*mu_k*w_k!
-    // Check factor of 1/(2) vs 1/(4) for m>0!
-    // Fourier series: P(mu, mu', phi) = sum_{m=0} (2 - delta_{m,0}) * P^m(mu, mu') * cos(m*phi).
-    // In azimuth integral (1/(2pi)) int_0^{2pi} cos(m(phi-phi')) cos(m(phi'-phi0)) dphi' = 0.5 * (1 + delta_{m,0}) * cos(m(phi-phi0)).
-    // So if we scale phase Z by (2 - delta_{m,0})? Wait: with R_m defined as the Fourier coefficient in
-    //   R(phi) = R_0 + 2 * sum_{m>=1} R_m * cos(m*phi),
-    // then in doubling/adding for m >= 1, the azimuth integral introduces a factor of 1 (NOT 2!) when R_m uses
-    //   R_m = (ssa / (4*(mi+mj))) * Z_m * ... (WITHOUT the factor of 2), AND at the end we sum R_0 + 2*R_1*cos(phi) + 2*R_2*cos(2*phi)!
-    // LET'S DOUBLE CHECK THAT!
-    // Single-scattering: R_ss(phi) = (ssa / (4*(mi+mj))) * [Z_0 + 2*Z_1*cos(phi) + 2*Z_2*cos(2*phi)] * (1 - exp).
-    // Double-scattering: int_0^{2pi} dphi'/(2pi) [Z_0 + 2 Z_1 cos(phi-phi')] [Z_0 + 2 Z_1 cos(phi'-phi0)]
-    //                  = Z_0^2 + 2 * Z_1^2 * cos(phi - phi0)!
-    // YES!! Every single order of scattering automatically carries the EXACT same factor `2` for m >= 1!
-    // So inside the m-th Fourier mode doubling/adding, there is NO extra factor of 2 — we simply compute R_m with
-    // Z_m = sum_{l>=m} beta_l P_l^m(mi) P_l^m(mj) and at the end sum R_0 + 2*R_1*cos(phi) + 2*R_2*cos(2*phi)!!
+    float t_fac = (fabsf(dmu) > 1e-4f)
+                ? ((ei - ej) / dmu)
+                : ((b0 / (0.25f * (mi + mj) * (mi + mj))) * expf(-2.0f * b0 / (mi + mj)));
     R[tid] = 0.25f * ssa * zm * r_fac * wj;
     T[tid] = 0.25f * ssa * zp * t_fac * wj;
     __shared__ float e_cur[N_STR];
     if (tid < N_STR) e_cur[tid] = expf(-fminf(80.0f, b0 / mu_all[tid]));
     __syncthreads();
 
-    // Doubling loop (symmetric homogeneous layer: R_top == R_bot == R, T_down == T_up == T)
     for (int d = 0; d < nd; ++d) {
-        // AB = R * R
         mm_quad_blk(R, R, AB);
-        // Q = (I - R^2)^{-1} * R^2
         mat6_inv_solve_blk(AB, Q);
-        // U = T + E_cur * (Q) + Q * T  -- wait: exact doubling formulas:
-        // D_down = (I + Q) * (T + E_cur) - E_cur? Let's write in standard de Haan form:
-        //   Let S = (I - R*R)^{-1} = I + Q.
-        //   Downward diffuse field at interface: D = Q * E_cur + T + Q * T
-        //   Upward   diffuse field at interface: U = R * E_cur + R * D
-        //   R_new = R + E_cur * U + T * U
-        //   T_new = E_cur * D + T * E_cur + T * D
-        // Note: (E_cur * M)[i, j] = e_cur[i] * M[i, j], and (M * E_cur)[i, j] = M[i, j] * e_cur[j]!
-        // Let's compute D into Tn (scratch) first:
-        mm_quad_blk(Q, T, Rn); // Rn = Q * T
-        float D_ij = Q[tid] * e_cur[j] + T[tid] + Rn[tid];
-        Tn[tid] = D_ij; // store D in Tn
+        mm_quad_blk(Q, T, Rn);
+        Tn[tid] = Q[tid] * e_cur[j] + T[tid] + Rn[tid];
         __syncthreads();
-        // U = R * E_cur + R * D
-        mm_quad_blk(R, Tn, U); // U = R * D
+        mm_quad_blk(R, Tn, U);
         U[tid] += R[tid] * e_cur[j];
         __syncthreads();
-        // R_new = R + E_cur * U + T * U
-        mm_quad_blk(T, U, Rn); // Rn = T * U
+        mm_quad_blk(T, U, Rn);
         Rn[tid] += R[tid] + e_cur[i] * U[tid];
-        // T_new = E_cur * D + T * E_cur + T * D
-        mm_quad_blk(T, Tn, AB); // AB = T * D
+        mm_quad_blk(T, Tn, AB);
         float T_new_ij = e_cur[i] * Tn[tid] + T[tid] * e_cur[j] + AB[tid];
         __syncthreads();
         R[tid] = Rn[tid];
@@ -422,16 +369,9 @@ __device__ void build_homog_layer_ad(
     }
 }
 
-// Algebraically exact 6x6 + Push-Through Layer Adding:
-// Uses ONLY the actually-needed slices of the upper stack:
-//   Rt_v0 (scalar): top reflectance from solar (col 6) to view (row 7)
-//   Rb[36] (6x6):   bottom reflectance on GL6 quadrature streams 0..5
-//   Td[6]  (6-vec): downward diffuse transmittance from solar (col 6) into GL6 streams
-//   Tu[6]  (6-vec): upward diffuse transmittance from GL6 streams to view (row 7)
-//   Et[8]  (8-vec): direct beam transmittance on streams 0..7
-// And ONE 6x6 inverse Inv = (I - Rb*Rl)^{-1}, reusing Rb*(I - Rl*Rb)^{-1} = Inv*Rb!
+// Algebraically exact 6x6 + Push-Through Layer Adding (64 threads)
 __device__ void add_layer_below_fast(
-    bool need_bottom, // false on final layer for m > 0 (skips Rb/Tu/Td updates completely!)
+    bool need_bottom,
     float& Rt_v0, float* Rb, float* Td, float* Tu, float* Et,
     const float* Rl, const float* Tl, const float* El,
     float* AB6, float* Inv6, float* M6, float* S6, float* Id2
@@ -439,7 +379,6 @@ __device__ void add_layer_below_fast(
     const int tid = threadIdx.x;
     __shared__ float rhs_g[NG], D_g[NG], Iup_g[NG], vt[NG], tu_new[NG];
 
-    // 1. AB6 = Rb[6x6] * Rl_gg[6x6]
     if (tid < 36) {
         int i = tid / NG, j = tid % NG;
         float s = 0.0f;
@@ -449,10 +388,8 @@ __device__ void add_layer_below_fast(
     }
     __syncthreads();
 
-    // 2. Inv6 = (I - AB6)^{-1} (exact or 2nd-order Neumann when ||AB6||_inf < 0.015)
     inv_I_minus_A_6x6(AB6, Inv6, M6);
 
-    // 3. Top illumination (solar beam j=6 ONLY -> Rt_v0 and Td[6])
     if (tid < NG) {
         float rb_rl0 = 0.0f;
         #pragma unroll
@@ -495,8 +432,6 @@ __device__ void add_layer_below_fast(
         Td[tid] = td_n;
     }
 
-    // 4. Bottom illumination via push-through identity: Rb*(I - Rl*Rb)^{-1} = Inv6 * Rb!
-    // S6 = Inv6 * Rb
     if (tid < 36) {
         int i = tid / NG, j = tid % NG;
         float s = 0.0f;
@@ -505,7 +440,6 @@ __device__ void add_layer_below_fast(
         S6[tid] = s;
     }
     if (tid < NG) {
-        // Precompute v_t[p] = Et[v]*Rl[v, p] + sum_k Tu[k]*Rl[k, p]
         float s = Et[NG + 1] * Rl[(NG + 1) * N_STR + tid];
         #pragma unroll
         for (int k = 0; k < NG; ++k) s = fmaf(Tu[k], Rl[k * N_STR + tid], s);
@@ -513,7 +447,6 @@ __device__ void add_layer_below_fast(
     }
     __syncthreads();
 
-    // Id2 = S6 * (diag(El) + Tl_gg)
     if (tid < 36) {
         int i = tid / NG, j = tid % NG;
         float s = S6[tid] * El[j];
@@ -523,7 +456,6 @@ __device__ void add_layer_below_fast(
     }
     __syncthreads();
 
-    // Rb_new = Rl_gg + (diag(El) + Tl_gg) * Id2
     if (tid < 36) {
         int i = tid / NG, j = tid % NG;
         float s = Rl[i * N_STR + j] + El[i] * Id2[tid];
@@ -531,7 +463,6 @@ __device__ void add_layer_below_fast(
         for (int k = 0; k < NG; ++k) s = fmaf(Tl[i * N_STR + k], Id2[k * NG + j], s);
         Rb[tid] = s;
     }
-    // Tu_new[j] = Et[v]*Tl[v, j] + Tu[j]*El[j] + sum_k Tu[k]*Tl[k, j] + sum_p vt[p]*Id2[p, j]
     if (tid < NG) {
         float s = Et[NG + 1] * Tl[(NG + 1) * N_STR + tid] + Tu[tid] * El[tid];
         #pragma unroll
@@ -547,20 +478,18 @@ __device__ void add_layer_below_fast(
     __syncthreads();
 }
 
-// Anchor RT output structure: 4 smooth diffuse fields per (pixel, anchor)!
 struct AnchorRT {
-    float R_ms;     // pure multiple-scattering atmospheric reflectance (R_AD_tot - R_ss_trunc)
-    float T_d_diff; // diffuse + delta-M forward-peak downward transmittance: T_down_tot - exp(-tau/mu0)
-    float T_u_diff; // diffuse + delta-M forward-peak upward   transmittance: T_up_tot   - exp(-tau/muv)
-    float s_bar;    // spherical albedo of atmosphere
+    float R_ms;
+    float T_d_diff;
+    float T_u_diff;
+    float s_bar;
 };
 
-// Solve exact 12-layer 6-stream Delta-M Adding-Doubling for ONE (pixel, anchor) using 64 threads!
-// Inputs: 12-layer tau_gas[12], tau_ray[12], tau_aer[12], ssa_aer, chi_aer, ray_b2, mu0, muv, raa_rad!
+// Solve exact 12-layer 6-stream Delta-M Adding-Doubling for ONE (pixel, anchor) using 64 threads (ZERO FP64!)
 __device__ void solve_12lay_ad_anchor(
-    const float* __restrict__ tau_gas, // [12]
-    const float* __restrict__ tau_ray, // [12]
-    const float* __restrict__ tau_aer, // [12]
+    const float* __restrict__ tau_gas,
+    const float* __restrict__ tau_ray,
+    const float* __restrict__ tau_aer,
     float ssa_aer, const float* __restrict__ chi_aer, float ray_b2,
     float mu0, float muv, float raa_rad,
     AnchorRT& out,
@@ -590,7 +519,6 @@ __device__ void solve_12lay_ad_anchor(
         for (int l = 0; l < N_LAY; ++l) tau_tot_orig += tau_gas[l] + tau_ray[l] + tau_aer[l];
     }
 
-    // Loop over Fourier azimuth modes m = 0..max_modes-1
     for (int m = 0; m < max_modes; ++m) {
         if (tid < N_STR) eval_plm_norm(mu_all[tid], m, plm_all + tid * NG);
         if (tid < 36) Rb[tid] = 0.0f;
@@ -600,8 +528,6 @@ __device__ void solve_12lay_ad_anchor(
 
         float Rt_v0 = 0.0f;
         bool has_scat = false;
-
-        // Accumulate exact mode-m truncated single-scattering along the way (tid == 0)
         float ss_m = 0.0f;
         float tau_ab_tr = 0.0f;
         float M_geom = 1.0f / mu0 + 1.0f / muv;
@@ -613,15 +539,11 @@ __device__ void solve_12lay_ad_anchor(
             float ssa_o = (tt > 1e-20f) ? (ts / tt) : 0.0f;
             float af_o = (ts > 1e-20f) ? ((ssa_aer * ta) / ts) : 0.0f;
 
-            // Exact analytic pure-absorbing layer fast-path (ZERO matrix multiplies or inversions!)
             if (ts < 5.0e-5f || (af_o <= 1e-8f && m > 2)) {
                 if (tid < N_STR) El[tid] = expf(-fminf(80.0f, tt / fmaxf(1e-4f, mu_all[tid])));
                 __syncthreads();
                 if (has_scat) {
-                    if (tid < NG) {
-                        Td[tid] *= El[tid];
-                        Tu[tid] *= El[tid];
-                    }
+                    if (tid < NG) { Td[tid] *= El[tid]; Tu[tid] *= El[tid]; }
                     if (tid < 36) {
                         int ri = tid / NG, cj = tid % NG;
                         Rb[tid] *= El[ri] * El[cj];
@@ -648,13 +570,12 @@ __device__ void solve_12lay_ad_anchor(
                     float term = (float)(2 * l2 + 1) * chi_t * p_v[l2] * p_0[l2];
                     zm += (((l2 - m) & 1) ? -term : term);
                 }
-                ss_m += 0.25f * ssa_tr * zm / (mu0 + muv) * (-expm1f(-tau_tr * M_geom)) * expf(-fminf(80.0f, tau_ab_tr * M_geom));
+                ss_m += 0.25f * ssa_tr * zm / (mu0 + muv) * one_minus_exp_neg(tau_tr * M_geom) * expf(-fminf(80.0f, tau_ab_tr * M_geom));
                 tau_ab_tr += tau_tr;
             }
 
             build_homog_layer_ad(m, tt, ssa_o, af_o, chi_aer, ray_b2, mu_all, wm_all, plm_all, Rl, Tl, El, AB, Q, U, D, W);
             if (!has_scat) {
-                // Upper stack was pure absorbing (Rb=Td=Tu=Rt=0): direct Beer-Lambert composition!
                 if (tid == 0) Rt_v0 = Et[NG + 1] * Rl[(NG + 1) * N_STR + NG] * Et[NG];
                 if (tid < 36) { int ri = tid / NG, cj = tid % NG; Rb[tid] = Rl[ri * N_STR + cj]; }
                 if (tid < NG) {
@@ -672,7 +593,7 @@ __device__ void solve_12lay_ad_anchor(
         }
 
         if (tid == 0) {
-            float az_w = (m == 0) ? 1.0f : (2.0f * cosf((float)m * raa_rad));
+            float az_w = (m == 0) ? 1.0f : (2.0f * __cosf((float)m * raa_rad));
             R_ad_tot   += az_w * Rt_v0;
             R_ss_trunc += az_w * ss_m;
 
@@ -715,57 +636,57 @@ __device__ __forceinline__ float phase_exact_hg_ray(float cos_sc, float af, floa
     return (1.0f - af) * p_ray + af * p_hg;
 }
 
-// Small 16x16 RBF solver (multiquadric phi(r) = sqrt(r^2 + c^2)) in FP64 for exact 2D (u_above, u_below) interpolation!
+// Small 16x16 RBF solver (multiquadric phi(r) = sqrt(r^2 + c^2)) in pure FP32 (ZERO FP64!)
 __device__ void solve_rbf16(
     const float* __restrict__ pts,   // [N_ANC * 2]: (u_ab, u_bl)
     const float* __restrict__ vals,  // [N_ANC * 4]: (R_ms, T_d_diff, T_u_diff, s_bar)
     float* __restrict__ w_out        // [N_ANC * 4]
 ) {
-    // Run on single thread (tid == 0): 16x16 Gaussian elimination with partial pivoting takes ~2 us!
-    constexpr double c2 = 0.04; // smooth shape parameter in u in [0, 1]^2
-    double A[N_ANC][N_ANC];
-    double B[N_ANC][4];
+    constexpr float c2 = 0.04f;
+    float A[N_ANC][N_ANC];
+    float B[N_ANC][4];
     for (int i = 0; i < N_ANC; ++i) {
         for (int j = 0; j < N_ANC; ++j) {
-            double d0 = (double)pts[i * 2 + 0] - (double)pts[j * 2 + 0];
-            double d1 = (double)pts[i * 2 + 1] - (double)pts[j * 2 + 1];
-            A[i][j] = sqrt(d0 * d0 + d1 * d1 + c2);
+            float d0 = pts[i * 2 + 0] - pts[j * 2 + 0];
+            float d1 = pts[i * 2 + 1] - pts[j * 2 + 1];
+            A[i][j] = sqrtf(d0 * d0 + d1 * d1 + c2);
         }
-        A[i][i] += 1e-8; // tiny Tikhonov ridge for guaranteed conditioning when anchors cluster
-        for (int k = 0; k < 4; ++k) B[i][k] = (double)vals[i * 4 + k];
+        A[i][i] += 1e-6f;
+        for (int k = 0; k < 4; ++k) B[i][k] = vals[i * 4 + k];
     }
     for (int k = 0; k < N_ANC; ++k) {
         int piv = k;
-        double mx = fabs(A[k][k]);
+        float mx = fabsf(A[k][k]);
         for (int i = k + 1; i < N_ANC; ++i) {
-            if (fabs(A[i][k]) > mx) { mx = fabs(A[i][k]); piv = i; }
+            if (fabsf(A[i][k]) > mx) { mx = fabsf(A[i][k]); piv = i; }
         }
         if (piv != k) {
-            for (int j = k; j < N_ANC; ++j) { double t = A[k][j]; A[k][j] = A[piv][j]; A[piv][j] = t; }
-            for (int c = 0; c < 4; ++c) { double t = B[k][c]; B[k][c] = B[piv][c]; B[piv][c] = t; }
+            for (int j = k; j < N_ANC; ++j) { float t = A[k][j]; A[k][j] = A[piv][j]; A[piv][j] = t; }
+            for (int c = 0; c < 4; ++c) { float t = B[k][c]; B[k][c] = B[piv][c]; B[piv][c] = t; }
         }
-        double inv_p = 1.0 / (fabs(A[k][k]) > 1e-14 ? A[k][k] : 1e-14);
+        float inv_p = 1.0f / (fabsf(A[k][k]) > 1e-12f ? A[k][k] : 1e-12f);
         for (int i = k + 1; i < N_ANC; ++i) {
-            double f = A[i][k] * inv_p;
+            float f = A[i][k] * inv_p;
             for (int j = k + 1; j < N_ANC; ++j) A[i][j] -= f * A[k][j];
             for (int c = 0; c < 4; ++c) B[i][c] -= f * B[k][c];
         }
     }
     for (int i = N_ANC - 1; i >= 0; --i) {
-        double inv_d = 1.0 / (fabs(A[i][i]) > 1e-14 ? A[i][i] : 1e-14);
+        float inv_d = 1.0f / (fabsf(A[i][i]) > 1e-12f ? A[i][i] : 1e-12f);
         for (int c = 0; c < 4; ++c) {
-            double s = B[i][c];
+            float s = B[i][c];
             for (int j = i + 1; j < N_ANC; ++j) s -= A[i][j] * B[j][c];
             B[i][c] = s * inv_d;
-            w_out[i * 4 + c] = (float)B[i][c];
+            w_out[i * 4 + c] = B[i][c];
         }
     }
 }
 
+template <int N_A = N_ANC>
 __device__ __forceinline__ void eval_rbf16(
     float u0, float u1,
-    const float* __restrict__ pts,   // [N_ANC * 2]
-    const float* __restrict__ w,     // [N_ANC * 4]
+    const float* __restrict__ pts,   // [N_A * 2]
+    const float* __restrict__ w,     // [N_A * 4]
     float& R_ms, float& T_d, float& T_u, float& sb,
     float& dTd_du0, float& dTd_du1, float& dTu_du0, float& dTu_du1,
     float& dRms_du0, float& dRms_du1, float& dsb_du0, float& dsb_du1
@@ -775,7 +696,7 @@ __device__ __forceinline__ void eval_rbf16(
     dTd_du0 = dTd_du1 = dTu_du0 = dTu_du1 = 0.0f;
     dRms_du0 = dRms_du1 = dsb_du0 = dsb_du1 = 0.0f;
     #pragma unroll
-    for (int a = 0; a < N_ANC; ++a) {
+    for (int a = 0; a < N_A; ++a) {
         float d0 = u0 - pts[a * 2 + 0];
         float d1 = u1 - pts[a * 2 + 1];
         float phi = sqrtf(d0 * d0 + d1 * d1 + c2);
